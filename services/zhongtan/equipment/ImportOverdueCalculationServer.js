@@ -252,7 +252,8 @@ exports.emptyReturnSaveAct = async req => {
         } 
       }
       await con.save()
-      await customer_srv.importDemurrageCheck(con.invoice_containers_customer_id)
+      // 计算页保存不再立即判定黑名单：避免“录入一个还箱日期就把客户当场解除”。
+      // 统一由次日 01:00 的 calculationCurrentOverdueDays 任务收敛。
     } else if(doc.invoice_containers_empty_return_overdue_free_days || doc.invoice_containers_edi_discharge_date){
       // 保存免箱期
       if(doc.invoice_containers_empty_return_overdue_free_days) {
@@ -378,8 +379,7 @@ exports.emptyReturnSaveAct = async req => {
                 } 
               }
               await oc.save()
-              
-              await customer_srv.importDemurrageCheck(oc.invoice_containers_customer_id)
+              // 同上：免箱期联动保存不立即判定黑名单，交给次日任务
             }
           } else {
             await tb_container.update(
@@ -409,6 +409,8 @@ exports.ediCalculationSaveAct = async req => {
     }
     if(doc.invoice_containers_actually_return_date) {
       con.invoice_containers_actually_return_date = doc.invoice_containers_actually_return_date
+      // 计算页人工录入的还箱日：标记为 MANUAL，不参与“已还箱”判定（只作费用计算参考）
+      con.invoice_containers_edi_return_source = 'MANUAL'
       con.invoice_containers_actually_return_overdue_days = doc.invoice_containers_actually_return_overdue_days
       con.invoice_containers_actually_return_overdue_amount = doc.invoice_containers_actually_return_overdue_amount
     }

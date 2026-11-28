@@ -3,6 +3,8 @@ const moment = require('moment')
 const GLBConfig = require('../util/GLBConfig')
 const ediMail = require('../util/EdiMail')
 const bookingMail = require('../util/BookingMail')
+const Mail = require('../util/Mail')
+const config = require('../app/config')
 const logger = require('../app/logger').createLogger(__filename)
 
 const cal_config_srv = require('../services/zhongtan/equipment/OverdueCalculationConfigServer')
@@ -95,7 +97,10 @@ const calculationCurrentOverdueDays = async () => {
               discharge_date = d.invoice_containers_edi_discharge_date
             }
             let return_date = moment().format('DD/MM/YYYY')
-            if(d.invoice_containers_actually_return_date) {
+            // 只认 EDI 邮件写入的还箱日；人工在计算页录入的日期（MANUAL）不作为计价基准，
+            // 否则录一个免箱期内的日期就能把超期天数和金额都“洗”成 0。
+            let ediReturn = d.invoice_containers_actually_return_date && String(d.invoice_containers_edi_return_source || '').trim().toUpperCase() !== 'MANUAL'
+            if(ediReturn) {
               return_date = d.invoice_containers_actually_return_date
             }
             let cal_result = await cal_config_srv.demurrageCalculation(free_days, discharge_date, return_date, d.invoice_masterbi_cargo_type, d.invoice_masterbi_destination.substring(0, 2), d.invoice_masterbi_carrier, d.invoice_containers_size, d.invoice_vessel_ata)
@@ -103,9 +108,9 @@ const calculationCurrentOverdueDays = async () => {
               let overdue_con = await tb_container.findOne({'where': {'invoice_containers_id': d.invoice_containers_id}})
               if(overdue_con) {
                 overdue_con.invoice_containers_current_overdue_days = cal_result.overdue_days
-                // 已还箱未开票的判断重新计算后超期费是否一致,不一致则更新
+                // 已还箱未开票的判断重新计算后超期费是否一致,不一致则更新（同样只认 EDI 还箱日）
                 if(d.invoice_containers_edi_discharge_date 
-                    && d.invoice_containers_actually_return_date 
+                    && ediReturn
                     && !d.invoice_containers_empty_return_invoice_date
                     && !d.invoice_containers_empty_return_receipt_date) {
                       if(cal_result.overdue_amount && overdue_con.invoice_containers_actually_return_overdue_amount && String(cal_result.overdue_amount) !== String(overdue_con.invoice_containers_actually_return_overdue_amount)) {
@@ -295,8 +300,55 @@ const calculationExportShipmentFee = async () => {
   }
 }
 
+// EDI 读取：上一轮没跑完就跳过本轮，避免两个会话抢同一批邮件（这是漏读的诱因之一）
+let ediRunning = false
+let ediZeroReadCount = 0
+
+const sendEdiAlert = async (subject, text) => {
+  try {
+    const reportTo = (config.ediMail && config.ediMail.reportTo) || ''
+    if (!reportTo) {
+      return
+    }
+    await Mail.sendMail(reportTo, subject, text)
+  } catch (e) {
+    logger.error('EDI告警邮件发送失败: ' + (e && e.message))
+  }
+}
+
+// 待匹配池回填：码头 EDI 早于舱单/托单到达的数据，录入后自动补
+// 默认随主任务每轮接力执行，不需要在生产 config 里单独注册定时任务
+let ediPendingRunning = false
+const runEdiPending = async () => {
+  if (ediPendingRunning) {
+    logger.warn('EDI待匹配池回填上一轮尚未结束，跳过本轮')
+    return
+  }
+  ediPendingRunning = true
+  try {
+    const stats = await ediMail.readEdiPending()
+    if (stats && stats.total > 0) {
+      logger.info('EDI待匹配池回填：处理 ' + stats.total + ' 条，成功 ' + stats.resolved + '，待重试 ' + stats.retried + '，放弃 ' + stats.gaveUp)
+    }
+  } catch (error) {
+    logger.error('EDI待匹配池回填失败: ' + (error && error.message))
+  } finally {
+    ediPendingRunning = false
+  }
+}
+
+// 保留独立入口：如需把回填拆成单独任务，在 config 里注册 readEdiPendingSchedule 即可
+const readEdiPendingSchedule = async () => {
+  await runEdiPending()
+}
+
 const readEdiMailSchedule = async () => {
-  try{
+  if (ediRunning) {
+    logger.warn('EDI读取上一轮尚未结束，跳过本轮')
+    return
+  }
+  ediRunning = true
+  try {
     logger.error('颤抖吧，要开始读取EDI文件了')
     let ediDepots = await tb_edi_depot.findAll({
       where: {
@@ -304,9 +356,65 @@ const readEdiMailSchedule = async () => {
       }
     })
     if(ediDepots && ediDepots.length > 0) {
-      await ediMail.readEdiMail(ediDepots)
+      const stats = await ediMail.readEdiMail(ediDepots)
+      if (stats && stats.total === 0) {
+        ediZeroReadCount++
+        if (ediZeroReadCount >= 2) {
+          logger.warn('EDI连续 ' + ediZeroReadCount + ' 轮没有读到邮件，请检查邮箱与发件方')
+          if (ediZeroReadCount === 2) {
+            await sendEdiAlert('EDI邮件连续两轮未读取到新邮件', '时间: ' + moment().format('YYYY-MM-DD HH:mm:ss') + '\n连续轮次: ' + ediZeroReadCount)
+          }
+        }
+      } else {
+        ediZeroReadCount = 0
+      }
     }
     logger.error('停止颤抖吧，要结束读取EDI文件了')
+  } catch (error) {
+    logger.error(error)
+  } finally {
+    ediRunning = false
+  }
+  // 本轮读取结束、锁已释放后再接力回填；不 await，回填慢也不会拖住下一轮读取
+  runEdiPending().catch(function () {})
+}
+
+// 每日汇总：把昨天的读取/失败/待匹配情况发出来，避免再靠人盯日志
+const ediDailyReportSchedule = async () => {
+  try {
+    const yesterday = moment().subtract(1, 'day').format('YYYY-MM-DD')
+    const statusRows = await model.simpleSelect(
+      `select task_status, count(*) as cnt from tbl_zhongtan_edi_mail_task
+        where created_at >= ? and created_at < ? group by task_status`,
+      [yesterday + ' 00:00:00', moment().format('YYYY-MM-DD') + ' 00:00:00']
+    )
+    const pendingRows = await model.simpleSelect(
+      `select status, count(*) as cnt from tbl_zhongtan_edi_pending
+        where created_at >= ? and created_at < ? group by status`,
+      [yesterday + ' 00:00:00', moment().format('YYYY-MM-DD') + ' 00:00:00']
+    )
+    const statusMap = { '0': '处理中', '1': '成功', '2': '失败', '3': '未匹配堆场', '4': '部分待匹配', '5': '忽略(非EDI)' }
+    const lines = ['EDI邮件读取日报 ' + yesterday]
+    lines.push('--- 附件处理 ---')
+    if (!statusRows || !statusRows.length) {
+      lines.push('无记录')
+    } else {
+      for (let i = 0; i < statusRows.length; i++) {
+        const row = statusRows[i]
+        lines.push((statusMap[row.task_status] || row.task_status) + ': ' + row.cnt)
+      }
+    }
+    lines.push('--- 待匹配池新增 ---')
+    if (!pendingRows || !pendingRows.length) {
+      lines.push('无记录')
+    } else {
+      for (let i = 0; i < pendingRows.length; i++) {
+        const row = pendingRows[i]
+        lines.push((row.status === '0' ? '待回填' : (row.status === '1' ? '已回填' : '已放弃')) + ': ' + row.cnt)
+      }
+    }
+    logger.info(lines.join(' | '))
+    await sendEdiAlert('EDI邮件读取日报 ' + yesterday, lines.join('\n'))
   } catch (error) {
     logger.error(error)
   } finally {
@@ -334,5 +442,7 @@ module.exports = {
   resetPaymentAdviceNo: resetPaymentAdviceNo,
   calculationExportShipmentFee: calculationExportShipmentFee,
   readEdiMailSchedule: readEdiMailSchedule,
+  readEdiPendingSchedule: readEdiPendingSchedule,
+  ediDailyReportSchedule: ediDailyReportSchedule,
   readBookingMailSchedule: readBookingMailSchedule
 }

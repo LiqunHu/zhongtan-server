@@ -467,6 +467,86 @@ const isDemurrageCheckTarget = async (r, vesselCache) => {
 }
 
 /**
+ * 还箱日期来源判定。
+ * ‘已还箱’只认 EDI 邮件写入的还箱动态；计算页人工录入的还箱日（source = MANUAL）
+ * 不能改变“未还箱”状态，否则操作员录一个免箱期内的日期就能把应缴算成 0，两头都判不到。
+ * 历史数据 source 为空，按 EDI 处理（沿用原行为）。
+ */
+const isEdiReturnDate = r => String(r.invoice_containers_edi_return_source || '').trim().toUpperCase() !== 'MANUAL'
+
+/**
+ * 单箱判定：返回 { due, paid, unpaid, lockReason, outstanding }
+ * lockReason 非空 → 该箱足以锁定客户；outstanding → 该箱仍欠费，阻止“已结清”解除。
+ */
+const evaluateOneContainer = async (r, vesselCache) => {
+  if (!(await isDemurrageCheckTarget(r, vesselCache))) return null
+
+  let due = containerDueAmount(r)
+  let paid = containerPaidAmount(r)
+  let unpaidOne = due - paid
+  let hasReceipt = !!(r.invoice_containers_empty_return_date_receipt_no
+    || r.invoice_containers_empty_return_date_receipt
+    || parseAmount(r.invoice_containers_empty_return_overdue_amount_receipt) > 0)
+  let returnDate = parseDateValue(r.invoice_containers_actually_return_date)
+  let receiptDate = parseDateValue(r.invoice_containers_empty_return_date_receipt)
+  let declaredDays = parseAmount(r.invoice_containers_empty_return_overdue_days)
+  // current_overdue_days 是每日任务按“免箱期至 EDI 还箱日/今天”重算的天数；
+  // 申报天数（empty_return_overdue_days）是开票时按录入还箱日算的静态值，只在没算过 current 时兜底。
+  let currentVal = r.invoice_containers_current_overdue_days
+  let hasCurrent = currentVal !== null && currentVal !== undefined && String(currentVal).trim() !== ''
+  let currentDays = hasCurrent ? parseAmount(currentVal) : null
+
+  let res = {
+    due: due,
+    paid: paid,
+    unpaid: unpaidOne > 0.01 ? Math.round(unpaidOne * 100) / 100 : 0,
+    lockReason: null,
+    outstanding: false
+  }
+
+  if (returnDate && isEdiReturnDate(r)) {
+    // 规则①：EDI 还箱动态已还箱，超过 3 天宽限期，滞期费未结清 → 拉黑
+    let graceOver = moment().startOf('day').diff(returnDate.clone().startOf('day'), 'days') > 3
+    if (!graceOver) {
+      // 宽限期内不构成锁定原因，但欠费仍阻止自动解除（避免刚还箱就先解开）
+      res.outstanding = res.unpaid > 0
+      return res
+    }
+    if (due > 0) {
+      if (res.unpaid > 0) {
+        // 不再用“金额>0”以外的条件做豁免：没有收据就是未结清
+        res.lockReason = !hasReceipt ? 'INVOICE_3'
+          : (parseAmount(r.invoice_containers_empty_return_overdue_deduction) > 0 ? 'INVOICE_1' : 'INVOICE_2')
+        res.outstanding = true
+      }
+    } else {
+      // 应缴为 0：只有“免箱期内还箱”才真的不用缴费；超期天数>0 说明费用没算出来或被改写成 0
+      let overdueDays = Math.max(declaredDays, currentDays === null ? 0 : currentDays)
+      if (overdueDays > 0) {
+        res.lockReason = 'INVOICE_6'
+        res.outstanding = true
+      }
+    }
+    return res
+  }
+
+  // 规则②：未收到 EDI 还箱动态（含只有人工录入还箱日的箱）→ 免箱期后超期 30 天锁定；
+  // 滞期费付到哪天就解锁到哪天，超过后继续锁定。
+  if (receiptDate && !moment().isAfter(receiptDate, 'day')) {
+    // 已付到覆盖日，欠费尚未形成
+    return res
+  }
+  let overdueDays = currentDays === null ? declaredDays : currentDays
+  if (overdueDays > 30) {
+    res.lockReason = receiptDate ? 'INVOICE_4' : 'INVOICE_5'
+    res.outstanding = true
+  } else {
+    res.outstanding = res.unpaid > 0
+  }
+  return res
+}
+
+/**
  * 注意：不做“同一提单合计”抵扣。
  * 实际案例（NTWARI / COSU6424029090）：7 个箱里 4 个多收 750、3 个少收 330，
  * 提单合计恰好打平甚至多收 420，但少收的那 3 个箱是收据截止日之后才还箱的真实欠费。
@@ -480,6 +560,7 @@ const BLACKLIST_RULE_NAME = {
   INVOICE_3: '规则①-已还箱超3天未结清(无收据)',
   INVOICE_4: '规则②-未还箱免箱后超30天(已开票未付)',
   INVOICE_5: '规则②-未还箱免箱后超30天(无收据)',
+  INVOICE_6: '规则①-已还箱超3天未结清(超期费未计算或被改成0)',
   MNR_1: '修箱费-已开票未收据',
   UNUSUAL_1: '异常票-已开票未收据',
   SETTLED: '自动解除-超期费已结清或已付到覆盖日',
@@ -495,6 +576,7 @@ const BLACKLIST_REASON_TEXT = {
   INVOICE_3: '已还箱超过3天宽限期，尚未收到超期费收据',
   INVOICE_4: '未还箱，收据支付截止日期已过且超期超过30天，费用未付',
   INVOICE_5: '未还箱，超期超过30天且费用未付',
+  INVOICE_6: '已还箱超过3天宽限期，超期天数大于0但超期费为0（未计算或被人工改成0）',
   MNR_1: '修箱费已开票但未收到收据',
   UNUSUAL_1: '异常票已开票但未收到收据'
 }
@@ -570,62 +652,45 @@ exports.evaluateCustomerBlacklist = async user_id => {
   let reasonCode = null
   let hit = null
   let details = []
+  let unpaidDetails = []
+  let totalUnpaid = 0
+  let outstandingCount = 0
   let vesselCache = new Map()
 
   for (let r of result) {
-    if (!(await isDemurrageCheckTarget(r, vesselCache))) continue
+    let one = await evaluateOneContainer(r, vesselCache)
+    if (!one) continue
 
-    let due = containerDueAmount(r)
-    let paid = containerPaidAmount(r)
-    let reason = null
+    if (one.unpaid > 0) {
+      totalUnpaid += one.unpaid
+      unpaidDetails.push({
+        container_id: r.invoice_containers_id,
+        container_no: r.invoice_containers_no,
+        due: one.due,
+        paid: one.paid,
+        unpaid: one.unpaid
+      })
+    }
+    if (one.outstanding) outstandingCount++
 
-    // “已还箱”只认 EDI 还箱动态（actually_return_date，由 EdiMail 写入）。
-    // empty_return_date 是开票基准日（未还箱时可能是预计还箱日），不能作为已还箱依据，
-    // 否则规则②“免箱期后超期 30 天”的门槛会被绕过。
-    let returnDate = parseDateValue(r.invoice_containers_actually_return_date)
-    let receiptDate = parseDateValue(r.invoice_containers_empty_return_date_receipt)
-
-    if (returnDate) {
-      // 规则①：EDI 还箱动态已还箱，超过 3 天宽限期，滞期费未结清 → 拉黑
-      let graceOver = moment().startOf('day').diff(returnDate.clone().startOf('day'), 'days') > 3
-      if (graceOver && due > 0 && paid < due) {
-        if (!r.invoice_containers_empty_return_overdue_amount_receipt) {
-          reason = 'INVOICE_3'
-        } else if (parseAmount(r.invoice_containers_empty_return_overdue_deduction) > 0) {
-          reason = 'INVOICE_1'
-        } else {
-          reason = 'INVOICE_2'
-        }
-      }
-    } else {
-      // 规则②：未收到 EDI 还箱动态 → 免箱期后超期 30 天锁定；滞期费付到哪天就解锁到哪天，超过再锁。
-      // 覆盖日不早于今天 = 已付到覆盖日，欠费尚未形成，跳过（下一次任务在覆盖日之后会重新判）。
-      if (receiptDate && !moment().isAfter(receiptDate, 'day')) continue
-      let overdueDays = Math.max(
-        parseAmount(r.invoice_containers_empty_return_overdue_days),
-        parseAmount(r.invoice_containers_current_overdue_days)
-      )
-      if (overdueDays > 30) {
-        reason = receiptDate ? 'INVOICE_4' : 'INVOICE_5'
+    if (one.lockReason) {
+      details.push({
+        container_id: r.invoice_containers_id,
+        container_no: r.invoice_containers_no,
+        bl: r.invoice_containers_bl,
+        order_no: r.invoice_containers_empty_return_date_receipt_no,
+        reason: one.lockReason + '_' + r.invoice_containers_id,
+        due: one.due,
+        paid: one.paid,
+        unpaid: one.unpaid
+      })
+      if (!shouldBlacklist) {
+        shouldBlacklist = true
+        reasonCode = one.lockReason
+        order = reasonCode + '_' + r.invoice_containers_id
+        hit = details[details.length - 1]
       }
     }
-
-    if (!reason) continue
-
-    shouldBlacklist = true
-    order = reason + '_' + r.invoice_containers_id
-    reasonCode = reason
-    hit = {
-      container_id: r.invoice_containers_id,
-      container_no: r.invoice_containers_no,
-      bl: r.invoice_containers_bl,
-      order_no: r.invoice_containers_empty_return_date_receipt_no,
-      reason: order,
-      due: due,
-      paid: paid
-    }
-    details.push(hit)
-    break
   }
 
   if (!shouldBlacklist && mnrResult.length > 0) {
@@ -652,32 +717,10 @@ exports.evaluateCustomerBlacklist = async user_id => {
     details.push(hit)
   }
 
-  // 是否已结清：按箱逐笔比对（已收+减免 vs 应缴），不做提单净额抵扣，且无未收据的修箱费/异常票。
-  // 同一提单里箱间多收/少收互相抵消会掩盖真实欠费，业务口径是按箱清。
-  let totalUnpaid = 0
-  let unpaidDetails = []
-  for (let r of result) {
-    let due = containerDueAmount(r)
-    if (due <= 0) continue
-    // 规则②的解锁口径：未收到 EDI 还箱动态的箱，滞期费付到哪天就解锁到哪天，
-    // 覆盖日不早于今天的不计入未结清。
-    let covDate = parseDateValue(r.invoice_containers_empty_return_date_receipt)
-    let hasEdiReturn = !!parseDateValue(r.invoice_containers_actually_return_date)
-    if (!hasEdiReturn && covDate && !moment().isAfter(covDate, 'day')) continue
-    let unpaidOne = due - containerPaidAmount(r)
-    if (unpaidOne > 0.01) {
-      totalUnpaid += unpaidOne
-      unpaidDetails.push({
-        container_id: r.invoice_containers_id,
-        container_no: r.invoice_containers_no,
-        due: due,
-        paid: containerPaidAmount(r),
-        unpaid: unpaidOne
-      })
-    }
-  }
+  // 是否已结清：以每箱的 outstanding 为准（与锁定判定同一套口径），
+  // 不能只看“金额字段为 0”——应缴被人工改成 0 的箱也算未结清。
   totalUnpaid = Math.round(totalUnpaid * 100) / 100
-  let settled = totalUnpaid <= 0.01 && mnrResult.length === 0 && unusualResult.length === 0
+  let settled = outstandingCount === 0 && mnrResult.length === 0 && unusualResult.length === 0
 
   return {
     user: user,
@@ -688,7 +731,8 @@ exports.evaluateCustomerBlacklist = async user_id => {
     settled: settled,
     totalUnpaid: totalUnpaid,
     unpaidDetails: unpaidDetails,
-    details: details
+    details: details,
+    outstandingCount: outstandingCount
   }
 }
 

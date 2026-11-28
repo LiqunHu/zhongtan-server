@@ -192,6 +192,11 @@ module.exports = db.defineModel('tbl_zhongtan_invoice_containers', {
     type: db.STRING(20),
     allowNull: true
   },
+  invoice_containers_edi_return_source: {
+    // 还箱日期来源：EDI = EDI邮件写入；MANUAL = 计算页人工录入（不参与“已还箱”判定）
+    type: db.STRING(10),
+    allowNull: true
+  },
   invoice_containers_actually_return_overdue_days: {
     // 还空场站
     type: db.STRING(10),
