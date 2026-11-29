@@ -231,29 +231,34 @@ exports.uploadEmptyStockContainer = async(esc) => {
         }
       }
 
+      // 幂等（按整个箱号范围判断，而不是只看最新一条）：
+      // 原实现只取 ORDER BY empty_stock_id DESC LIMIT 1 那条来比日期，
+      // 箱一旦换过周期（上一条 status=2 已离场），同一封历史 EDI 事件重放
+      // 就会在新周期上再 create 一条只有单个日期的孤立记录。
+      // 现在只要该箱任意一条记录已经带着本次事件的日期，就视为已落过。
+      const sameCols = [
+        ['discharge_date', esc.discharge_date],
+        ['gate_out_terminal_date', esc.gate_out_terminal_date],
+        ['gate_in_depot_date', esc.gate_in_depot_date],
+        ['gate_out_depot_date', esc.gate_out_depot_date],
+        ['gate_in_terminal_date', esc.gate_in_terminal_date],
+        ['loading_date', esc.loading_date]
+      ].filter(item => item[1])
+      if(sameCols.length > 0) {
+        const sameWhere = sameCols.map(item => ' empty_stock_' + item[0] + ' = ? ').join('OR')
+        const sameSql = ` SELECT empty_stock_id FROM tbl_zhongtan_empty_stock WHERE state = ? AND empty_stock_container_no = ? AND empty_stock_container_owner = ? AND (` + sameWhere + `) LIMIT 1`
+        const sameReplacements = [GLBConfig.ENABLE, esc.container_no, empty_stock_container_owner].concat(sameCols.map(item => item[1]))
+        const sameRows = await model.simpleSelect(sameSql, sameReplacements)
+        if(sameRows && sameRows.length > 0) {
+          return
+        }
+      }
+
       let queryStr = ` SELECT * FROM tbl_zhongtan_empty_stock WHERE state = ? AND empty_stock_container_no = ? AND empty_stock_container_owner = ? ORDER BY empty_stock_id DESC LIMIT 1`
       let replacements = [GLBConfig.ENABLE, esc.container_no, empty_stock_container_owner]
       let existEsc = await model.simpleSelect(queryStr, replacements)
       let upload_es = {}
       if(existEsc && existEsc.length > 0) {
-        // 如果更新日期与记录一致,则不更新
-        let isSameRecord = false
-        if(esc.discharge_date && existEsc[0].empty_stock_discharge_date && moment(esc.discharge_date).isSame(moment(existEsc[0].empty_stock_discharge_date))) {
-          isSameRecord = true
-        }
-        if(esc.gate_out_terminal_date && existEsc[0].empty_stock_gate_out_terminal_date && moment(esc.gate_out_terminal_date).isSame(moment(existEsc[0].empty_stock_gate_out_terminal_date))) {
-          isSameRecord = true
-        }
-        if(esc.gate_in_depot_date && existEsc[0].empty_stock_gate_in_depot_date && moment(esc.gate_in_depot_date).isSame(moment(existEsc[0].empty_stock_gate_in_depot_date))) {
-          isSameRecord = true
-        }
-        if(esc.gate_out_depot_date && existEsc[0].empty_stock_gate_out_depot_date && moment(esc.gate_out_depot_date).isSame(moment(existEsc[0].empty_stock_gate_out_depot_date))) {
-          isSameRecord = true
-        }
-        if(isSameRecord) {
-          return
-        }
-
         if(esc.discharge_date || esc.gate_out_terminal_date || esc.gate_in_depot_date || esc.gate_out_depot_date) {
           // 进口
           if(existEsc[0].empty_stock_container_status === '2') {
