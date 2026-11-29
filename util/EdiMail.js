@@ -33,6 +33,9 @@ const EDI_CFG = Object.assign({
   maxPerRun: 200,
   maxRetry: 3,
   pendingPerRun: 200,
+  // 待匹配池放弃阈值：每 5 分钟一轮，288 轮 ≈ 24 小时。
+  // 原来硬编码 5 轮（25 分钟），箱/舱单常滞后数小时才录入，等于直接丢数据
+  pendingMaxRetry: 288,
   keepArchiveDays: 90,
   reportTo: ''
 }, config.ediMail || {})
@@ -1422,7 +1425,7 @@ const readEdiPending = async (limit) => {
     } else {
       row.retry_count = retryCount + 1
       row.last_try_time = new Date()
-      if (row.retry_count >= 5) {
+      if (row.retry_count >= Number(EDI_CFG.pendingMaxRetry || 288)) {
         row.status = '2'
         stats.gaveUp++
       } else {
