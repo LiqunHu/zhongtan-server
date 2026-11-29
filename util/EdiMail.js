@@ -1242,22 +1242,25 @@ const readEdiMail = async (ediDepots, options) => {
       }
     } else {
       const cursor = await getCursor(EDI_CFG.mailbox)
-      if (Number(cursor.cursor_uidvalidity || 0) !== uidvalidity) {
-        logger.warn('EDI邮箱 UIDVALIDITY 变化(' + cursor.cursor_uidvalidity + ' -> ' + uidvalidity + ')，游标归零全量扫描')
-        cursor.cursor_uidvalidity = uidvalidity
-        cursor.cursor_last_uid = 0
-        await cursor.save()
-      }
       let lastUid = Number(cursor.cursor_last_uid || 0)
+      const curUidValidity = Number(cursor.cursor_uidvalidity || 0)
       // 首次上线：游标直接落到当前最大 UID，避免把历史邮件当新邮件重放
       // （历史补数交给回放脚本，见 edi-audit 方案）
-      if (Number(cursor.cursor_uidvalidity || 0) === 0) {
+      // 注意：必须先判断"首次(0)"，再判断"UIDVALIDITY 变化"，否则首次行会被
+      // 变化分支改写成 uidvalidity=真实值 + last_uid=0，导致从第一封开始全量重放
+      if (curUidValidity === 0) {
         const all = await searchUids(imap, ['ALL'])
         lastUid = all.length ? Number(all[all.length - 1]) : 0
         cursor.cursor_uidvalidity = uidvalidity
         cursor.cursor_last_uid = lastUid
         await cursor.save()
         logger.info('EDI首次运行，游标初始化到 UID=' + lastUid + '，历史邮件请用回放脚本处理')
+      } else if (curUidValidity !== uidvalidity) {
+        logger.warn('EDI邮箱 UIDVALIDITY 变化(' + curUidValidity + ' -> ' + uidvalidity + ')，游标归零全量扫描')
+        cursor.cursor_uidvalidity = uidvalidity
+        cursor.cursor_last_uid = 0
+        await cursor.save()
+        lastUid = 0
       }
       let incremental = []
       try {
@@ -1288,6 +1291,17 @@ const readEdiMail = async (ediDepots, options) => {
     stats.total = uids.length
     if (!uids.length) {
       stats.cost = Date.now() - startedAt
+      // 没有新邮件也要刷新 last_run_time，否则监控看不出任务还活着
+      if (mode === 'normal') {
+        try {
+          const cursor = await getCursor(EDI_CFG.mailbox)
+          cursor.cursor_uidvalidity = uidvalidity
+          cursor.cursor_last_run_time = new Date()
+          await cursor.save()
+        } catch (e) {
+          logger.error('EDI游标更新失败: ' + e.message)
+        }
+      }
       logger.info('EDI读取完成 read=0 (没有新邮件) cost=' + stats.cost + 'ms')
       return stats
     }
