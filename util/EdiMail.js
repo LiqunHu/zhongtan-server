@@ -686,25 +686,29 @@ const updateContainerEdi = async (ediData, options) => {
       if (incon.invoice_containers_edi_discharge_date) {
         dischargeDate = incon.invoice_containers_edi_discharge_date
       }
-      if (!invoiced) {
-        const dischargePort = bl.invoice_masterbi_destination.substring(0, 2)
-        let freeDays = 0
-        if (incon.invoice_containers_empty_return_overdue_free_days) {
-          freeDays = parseInt(incon.invoice_containers_empty_return_overdue_free_days)
-        } else {
-          freeDays = await cal_config_srv.queryContainerFreeDays(bl.invoice_masterbi_cargo_type, dischargePort, chargeCarrier, incon.invoice_containers_size, dischargeDate)
-        }
-        const calResult = await cal_config_srv.demurrageCalculation(freeDays, dischargeDate, incon.invoice_containers_actually_return_date, bl.invoice_masterbi_cargo_type, dischargePort, chargeCarrier, incon.invoice_containers_size, vessel ? vessel.invoice_vessel_ata : '')
-        if (calResult && calResult.diff_days !== -1) {
-          incon.invoice_containers_actually_return_overdue_days = calResult.overdue_days
-          incon.invoice_containers_actually_return_overdue_amount = calResult.overdue_amount
-        }
-        if (!incon.invoice_containers_empty_return_date) {
-          // 没有计算过滞期费
-          incon.invoice_containers_empty_return_date = incon.invoice_containers_actually_return_date
-          incon.invoice_containers_empty_return_overdue_days = incon.invoice_containers_actually_return_overdue_days
-          incon.invoice_containers_empty_return_overdue_amount = incon.invoice_containers_actually_return_overdue_amount
-        }
+      // EDI 到达即按报文日期计算实际口径，不再因已开票/已出收据而跳过
+      // 只写 actually_* 实际口径，不动 empty_* 开票口径，避免直接改账
+      const dischargePort = bl.invoice_masterbi_destination.substring(0, 2)
+      let freeDays = 0
+      if (incon.invoice_containers_empty_return_overdue_free_days) {
+        freeDays = parseInt(incon.invoice_containers_empty_return_overdue_free_days)
+      } else {
+        freeDays = await cal_config_srv.queryContainerFreeDays(bl.invoice_masterbi_cargo_type, dischargePort, chargeCarrier, incon.invoice_containers_size, dischargeDate)
+      }
+      const calResult = await cal_config_srv.demurrageCalculation(freeDays, dischargeDate, incon.invoice_containers_actually_return_date, bl.invoice_masterbi_cargo_type, dischargePort, chargeCarrier, incon.invoice_containers_size, vessel ? vessel.invoice_vessel_ata : '')
+      if (calResult && calResult.diff_days !== -1) {
+        incon.invoice_containers_actually_return_overdue_days = calResult.overdue_days
+        incon.invoice_containers_actually_return_overdue_amount = calResult.overdue_amount
+      }
+      if (!incon.invoice_containers_empty_return_date) {
+        // 还没有开票口径，直接跟随实际口径
+        incon.invoice_containers_empty_return_date = incon.invoice_containers_actually_return_date
+        incon.invoice_containers_empty_return_overdue_days = incon.invoice_containers_actually_return_overdue_days
+        incon.invoice_containers_empty_return_overdue_amount = incon.invoice_containers_actually_return_overdue_amount
+      } else if (invoiced && (String(incon.invoice_containers_empty_return_overdue_days) !== String(incon.invoice_containers_actually_return_overdue_days)
+        || String(incon.invoice_containers_empty_return_overdue_amount) !== String(incon.invoice_containers_actually_return_overdue_amount))) {
+        // 已开票/已出收据但实际口径变了：标记需红冲重开（前端显示红色 UNINVOICE）
+        incon.invoice_containers_empty_return_edit_flg = GLBConfig.ENABLE
       }
       if (incon.invoice_containers_actually_return_date && dischargeDate) {
         // 集装箱使用天数， gate in date - dischatge date
