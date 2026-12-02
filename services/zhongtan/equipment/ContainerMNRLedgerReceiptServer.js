@@ -211,7 +211,7 @@ exports.receiptAct = async req => {
       uploadfile_bank_info: doc.receipt_bank_info
     })
     invoice.uploadfile_receipt_no = receipt_no
-    invoice.save()
+    await invoice.save()
 
     mnr.mnr_ledger_receipt_amount = invoice.uploadfile_amount
     mnr.mnr_ledger_receipt_date = moment(curDate).format('YYYY-MM-DD HH:mm:ss')
@@ -220,10 +220,16 @@ exports.receiptAct = async req => {
     mnr.mnr_ledger_check_no = doc.mnr_invoice_check_no
     mnr.mnr_ledger_bank_reference_no = doc.mnr_invoice_bank_reference_no
     mnr.mnr_ledger_bank_info = doc.receipt_bank_info
-    mnr.save()
+    await mnr.save()
 
-
-    await customer_srv.importDemurrageCheck(mnr.mnr_ledger_corresponding_payer_id)
+    // 收据落库后再判定：修箱费已收据会参与“是否结清”的判断，未 await 会读不到本次收据号
+    await customer_srv.importDemurrageCheck(mnr.mnr_ledger_corresponding_payer_id, {
+      doc_no: mnr.mnr_ledger_invoice_no,
+      receipt_no: receipt_no,
+      container_no: mnr.mnr_ledger_container_no,
+      operator_id: user ? user.user_id : null,
+      operator_name: user ? (user.user_name || user.user_username) : null
+    })
     return common.success({ url: fileInfo.url })
   } catch(e) {
     return common.error('generate_file_01')

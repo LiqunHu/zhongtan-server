@@ -214,6 +214,7 @@ exports.doReceiptAct = async req => {
         overdue_invoice_containers_invoice_uploadfile_id : file_id
       }
     })
+    let checkedCustomers = new Map()
     for(let incon of invoiceContainers) {
       let con = await tb_container.findOne({
         where: {
@@ -234,7 +235,26 @@ exports.doReceiptAct = async req => {
       incon.overdue_invoice_containers_receipt_date = curDate
       await incon.save()
 
-      await customer_srv.importDemurrageCheck(con.invoice_containers_customer_id)
+      // 同一客户只判定一次，收据里所有箱落库后再统一复核
+      let cid = con.invoice_containers_customer_id
+      if(cid && !checkedCustomers.has(cid)) {
+        checkedCustomers.set(cid, {
+          receipt_no: receipt_no,
+          bl_no: con.invoice_containers_bl,
+          container_no: con.invoice_containers_no,
+          container_id: con.invoice_containers_id,
+          operator_id: user ? user.user_id : null,
+          operator_name: user ? (user.user_name || user.user_username) : null
+        })
+      }
+    }
+
+    // 开收据后按客户判定一次：importDemurrageCheck 内部同时包含“锁定”和“结清解锁”，
+    // 传入收据上下文后，解锁审计会带收据号/提单号/箱号，已结清立即解除，不等每日任务
+    for(let entry of checkedCustomers) {
+      let cid = entry[0]
+      let ctx = entry[1]
+      await customer_srv.importDemurrageCheck(cid, ctx)
     }
     invoice.uploadfile_receipt_no = receipt_no
     await invoice.save()

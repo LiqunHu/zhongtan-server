@@ -547,10 +547,14 @@ const evaluateOneContainer = async (r, vesselCache) => {
 }
 
 /**
- * 注意：不做“同一提单合计”抵扣。
- * 实际案例（NTWARI / COSU6424029090）：7 个箱里 4 个多收 750、3 个少收 330，
- * 提单合计恰好打平甚至多收 420，但少收的那 3 个箱是收据截止日之后才还箱的真实欠费。
- * 按提单净额算会把真实欠费抵掉，导致该拉黑的客户没被拉黑。
+ * 提单级合计豁免（业务口径，2026-12 用户确认）：
+ * 同一提单号下，已开收据 + 减免金额合计 “大于或等于” 计算出来的超期费合计时，
+ * 视为该提单已结清——多收部分可覆盖同票少收箱，不拉黑，也不阻止自动解除。
+ * 减免视同收讫（公司已批准免收）；只有“已收合计不足”时才按单箱判定。
+ * 无应缴且无收款的提单不参与豁免，避免“超期费被改成 0”的箱（INVOICE_6）被当成结清。
+ * 只汇总纳入判定范围的箱（SOC/拍卖/2020 年前卸船已排除）。
+ * 历史说明：早期曾因 NTWARI(COSU6424029090) “多收 750 抵少收 330” 而禁用提单抵扣，
+ * 现按最新业务口径恢复：合计收足（含打平）即视为该提单结清。
  */
 
 // 规则分布名称：代码 → 规则序号 + 中文名称（导出清单、审计日志、任务日志统一用它核对
@@ -657,18 +661,78 @@ exports.evaluateCustomerBlacklist = async user_id => {
   let outstandingCount = 0
   let vesselCache = new Map()
 
+  // 第一步：逐箱判定
+  let evaluated = []
   for (let r of result) {
     let one = await evaluateOneContainer(r, vesselCache)
     if (!one) continue
+    evaluated.push({ r: r, one: one })
+  }
+
+  // 第二步：提单级合计豁免（口径见上方说明）
+  let blGroups = new Map()
+  for (let item of evaluated) {
+    let bl = String(item.r.invoice_containers_bl || '').trim()
+    // 没有提单号的箱自成一组，避免把不相干的箱凑到一起
+    let key = bl ? 'BL:' + bl : 'C:' + item.r.invoice_containers_id
+    if (!blGroups.has(key)) blGroups.set(key, { bl: bl || null, items: [] })
+    blGroups.get(key).items.push(item)
+  }
+  let waived = []
+  let waivedTotalUnpaid = 0
+  for (let g of blGroups.values()) {
+    let sumDue = 0
+    let sumPaid = 0
+    for (let it of g.items) {
+      sumDue += it.one.due
+      // 已收 = 收据 + 减免（减免视同收讫）
+      sumPaid += it.one.paid
+    }
+    sumDue = Math.round(sumDue * 100) / 100
+    sumPaid = Math.round(sumPaid * 100) / 100
+    // 无应缴也无收款：不豁免，保留“超期费未计算/被改成0”的锁定
+    if (sumDue <= 0 && sumPaid <= 0) continue
+    // 已收合计大于或等于应缴合计即视为结清（打平也算）
+    if (sumPaid < sumDue - 0.01) continue
+
+    let affected = []
+    for (let it of g.items) {
+      if (!it.one.lockReason && !it.one.outstanding) continue
+      affected.push({
+        container_id: it.r.invoice_containers_id,
+        container_no: it.r.invoice_containers_no,
+        due: it.one.due,
+        paid: it.one.paid,
+        unpaid: it.one.unpaid,
+        reason: it.one.lockReason || null
+      })
+      if (it.one.unpaid > 0) waivedTotalUnpaid += it.one.unpaid
+      it.one.lockReason = null
+      it.one.outstanding = false
+      it.one.waivedByBl = true
+    }
+    if (affected.length > 0) {
+      waived.push({ bl: g.bl, sum_due: sumDue, sum_paid: sumPaid, containers: affected })
+    }
+  }
+  waivedTotalUnpaid = Math.round(waivedTotalUnpaid * 100) / 100
+
+  // 第三步：汇总（提单豁免后的结果）
+  for (let item of evaluated) {
+    let r = item.r
+    let one = item.one
 
     if (one.unpaid > 0) {
-      totalUnpaid += one.unpaid
+      // 被提单合计豁免的箱不再计入“未结清欠费”
+      if (!one.waivedByBl) totalUnpaid += one.unpaid
       unpaidDetails.push({
         container_id: r.invoice_containers_id,
         container_no: r.invoice_containers_no,
+        bl: r.invoice_containers_bl,
         due: one.due,
         paid: one.paid,
-        unpaid: one.unpaid
+        unpaid: one.unpaid,
+        waived_by_bl: !!one.waivedByBl
       })
     }
     if (one.outstanding) outstandingCount++
@@ -732,7 +796,10 @@ exports.evaluateCustomerBlacklist = async user_id => {
     totalUnpaid: totalUnpaid,
     unpaidDetails: unpaidDetails,
     details: details,
-    outstandingCount: outstandingCount
+    outstandingCount: outstandingCount,
+    // 提单级合计豁免明细：bl / 提单应缴合计 / 提单已收合计(收据+减免) / 被豁免的箱
+    waived: waived,
+    waivedTotalUnpaid: waivedTotalUnpaid
   }
 }
 
@@ -745,6 +812,8 @@ exports.evaluateCustomerBlacklist = async user_id => {
 exports.applyCustomerBlacklist = async (user_id, options) => {
   let apply = !!(options && options.apply)
   let operator = (options && options.operator) || null
+  // 触发上下文（收据号/提单/箱号），用于解锁审计留痕
+  let ctx = (options && options.ctx) || {}
   let ev = await exports.evaluateCustomerBlacklist(user_id)
   if (!ev) return { action: 'none' }
 
@@ -799,8 +868,14 @@ exports.applyCustomerBlacklist = async (user_id, options) => {
       await writeBlacklistLog(Object.assign({}, logBase, {
         action: 'UNLOCK',
         reason_code: 'SETTLED',
-        reason_text: '超期费及修箱费/异常票已全部结清，自动解除',
+        reason_text: '超期费及修箱费/异常票已全部结清，自动解除'
+          + (ctx.receipt_no || ctx.doc_no
+            ? '（' + [ctx.doc_no ? '单据 ' + ctx.doc_no : null, ctx.receipt_no ? '收据 ' + ctx.receipt_no : null].filter(Boolean).join(' / ') + '）'
+            : ''),
         order_no: prevOrder || null,
+        bl_no: ctx.bl_no || null,
+        container_no: ctx.container_no || null,
+        container_id: ctx.container_id || null,
         unpaid: 0,
         after_status: GLBConfig.DISABLE
       }))
@@ -808,19 +883,27 @@ exports.applyCustomerBlacklist = async (user_id, options) => {
     return { action: 'release', settled: ev.settled, prev_order: prevOrder }
   }
 
-  return { action: 'keep', shouldBlacklist: ev.shouldBlacklist, settled: ev.settled, unpaid: ev.totalUnpaid, reasonCode: ev.reasonCode }
+  return {
+    action: 'keep',
+    shouldBlacklist: ev.shouldBlacklist,
+    settled: ev.settled,
+    unpaid: ev.totalUnpaid,
+    reasonCode: ev.reasonCode,
+    waived: ev.waived ? ev.waived.length : 0,
+    waivedTotal: ev.waivedTotalUnpaid || 0
+  }
 }
 
 /**
  * 检查客户是否有进口超期,并自动设置黑名单
  * @param {} user_id
  */
-exports.importDemurrageCheck = async user_id => {
+exports.importDemurrageCheck = async (user_id, ctx) => {
   if (!user_id) return
   try {
-    let ret = await exports.applyCustomerBlacklist(user_id, { apply: true })
+    let ret = await exports.applyCustomerBlacklist(user_id, { apply: true, ctx: ctx })
     if (ret.action === 'blacklist' || ret.action === 'release') {
-      logger.info('[blacklist] auto ' + ret.action + ' ' + user_id + ' rule=' + (ret.reasonCode || '-') + '(' + (exports.getBlacklistRuleName(ret.reasonCode) || '-') + ') order=' + (ret.order || '') + ' settled=' + ret.settled)
+      logger.info('[blacklist] auto ' + ret.action + ' ' + user_id + ' rule=' + (ret.reasonCode || '-') + '(' + (exports.getBlacklistRuleName(ret.reasonCode) || '-') + ') order=' + (ret.order || '') + ' settled=' + ret.settled + ' blWaived=' + (ret.waived || 0))
     }
     return ret
   } catch (error) {
@@ -836,7 +919,7 @@ exports.importDemurrageCheck = async user_id => {
  */
 exports.autoBlacklistSweep = async options => {
   let apply = !!(options && options.apply)
-  let stats = { scanned: 0, blacklisted: 0, released: 0, kept: 0, manual_skip: 0, errors: 0, rules: {} }
+  let stats = { scanned: 0, blacklisted: 0, released: 0, kept: 0, manual_skip: 0, errors: 0, rules: {}, bl_waived: 0, bl_waived_amount: 0 }
   let startedAt = Date.now()
 
   // 候选客户：有超期费可能性的箱 / 未收据的修箱费 / 未收据的异常票 / 当前处于黑名单的客户
@@ -875,7 +958,11 @@ exports.autoBlacklistSweep = async options => {
         logger.info('[blacklist-sweep] ' + (apply ? '' : '[dry-run] ') + 'release ' + c.user_id + ' rule=' + (ruleName || 'SETTLED'))
       } else if (ret.action === 'keep') {
         stats.kept++
-        logger.info('[blacklist-sweep] ' + (apply ? '' : '[dry-run] ') + 'keep ' + c.user_id + ' shouldBlacklist=' + ret.shouldBlacklist + ' settled=' + ret.settled + ' unpaid=' + ret.unpaid + ' rule=' + (ruleName || '-'))
+        if (ret.waived) {
+          stats.bl_waived++
+          stats.bl_waived_amount = Math.round((stats.bl_waived_amount + (ret.waivedTotal || 0)) * 100) / 100
+        }
+        logger.info('[blacklist-sweep] ' + (apply ? '' : '[dry-run] ') + 'keep ' + c.user_id + ' shouldBlacklist=' + ret.shouldBlacklist + ' settled=' + ret.settled + ' unpaid=' + ret.unpaid + ' blWaived=' + (ret.waived || 0) + ' rule=' + (ruleName || '-'))
       } else if (ret.action === 'manual_skip') {
         stats.manual_skip++
       }

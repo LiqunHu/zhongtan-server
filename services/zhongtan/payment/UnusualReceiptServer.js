@@ -214,7 +214,12 @@ exports.receiptAct = async req => {
     unusal.unusual_receipt_no = receipt_no
     unusal.unusual_receipt_date = moment().format('YYYY/MM/DD HH:mm:ss')
     await unusal.save()
-    await customer_srv.importDemurrageCheck(unusal.unusual_invoice_party)
+    await customer_srv.importDemurrageCheck(unusal.unusual_invoice_party, {
+      doc_no: unusal.unusual_invoice_no,
+      receipt_no: receipt_no,
+      operator_id: user ? user.user_id : null,
+      operator_name: user ? (user.user_name || user.user_username) : null
+    })
     return common.success({ url: fileInfo.url })
   } catch(e) {
     return common.error('generate_file_01')
