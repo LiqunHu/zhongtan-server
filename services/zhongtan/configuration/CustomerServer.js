@@ -467,15 +467,10 @@ const isDemurrageCheckTarget = async (r, vesselCache) => {
 }
 
 /**
- * 还箱日期来源判定。
- * ‘已还箱’只认 EDI 邮件写入的还箱动态；计算页人工录入的还箱日（source = MANUAL）
- * 不能改变“未还箱”状态，否则操作员录一个免箱期内的日期就能把应缴算成 0，两头都判不到。
- * 历史数据 source 为空，按 EDI 处理（沿用原行为）。
- */
-const isEdiReturnDate = r => String(r.invoice_containers_edi_return_source || '').trim().toUpperCase() !== 'MANUAL'
-
-/**
  * 单箱判定：返回 { due, paid, unpaid, lockReason, outstanding }
+ * 还箱判定：只要箱上有还箱日（EDI 邮件写入或计算页人工录入）即视为“已还箱”，走规则①；
+ * 人工录入的还箱日同样作数，只有完全没有还箱日的箱才算“未还箱”，走规则②。
+ * 注：source 字段仅作来源留痕，不再参与判定。
  * lockReason 非空 → 该箱足以锁定客户；outstanding → 该箱仍欠费，阻止“已结清”解除。
  */
 const evaluateOneContainer = async (r, vesselCache) => {
@@ -490,8 +485,8 @@ const evaluateOneContainer = async (r, vesselCache) => {
   let returnDate = parseDateValue(r.invoice_containers_actually_return_date)
   let receiptDate = parseDateValue(r.invoice_containers_empty_return_date_receipt)
   let declaredDays = parseAmount(r.invoice_containers_empty_return_overdue_days)
-  // current_overdue_days 是每日任务按“免箱期至 EDI 还箱日/今天”重算的天数；
-  // 申报天数（empty_return_overdue_days）是开票时按录入还箱日算的静态值，只在没算过 current 时兜底。
+  // current_overdue_days 是每日任务按“免箱期至还箱日/今天”重算的天数；
+  // 申报天数（empty_return_overdue_days）是开票时按还箱日算的静态值，只在没算过 current 时兜底。
   let currentVal = r.invoice_containers_current_overdue_days
   let hasCurrent = currentVal !== null && currentVal !== undefined && String(currentVal).trim() !== ''
   let currentDays = hasCurrent ? parseAmount(currentVal) : null
@@ -504,8 +499,8 @@ const evaluateOneContainer = async (r, vesselCache) => {
     outstanding: false
   }
 
-  if (returnDate && isEdiReturnDate(r)) {
-    // 规则①：EDI 还箱动态已还箱，超过 3 天宽限期，滞期费未结清 → 拉黑
+  if (returnDate) {
+    // 规则①：已还箱（EDI 或人工录入），超过 3 天宽限期，滞期费未结清 → 拉黑
     let graceOver = moment().startOf('day').diff(returnDate.clone().startOf('day'), 'days') > 3
     if (!graceOver) {
       // 宽限期内不构成锁定原因，但欠费仍阻止自动解除（避免刚还箱就先解开）
@@ -530,7 +525,7 @@ const evaluateOneContainer = async (r, vesselCache) => {
     return res
   }
 
-  // 规则②：未收到 EDI 还箱动态（含只有人工录入还箱日的箱）→ 免箱期后超期 30 天锁定；
+  // 规则②：完全没有还箱日（EDI 未收到、也没人工录入过）→ 免箱期后超期 30 天锁定；
   // 滞期费付到哪天就解锁到哪天，超过后继续锁定。
   if (receiptDate && !moment().isAfter(receiptDate, 'day')) {
     // 已付到覆盖日，欠费尚未形成

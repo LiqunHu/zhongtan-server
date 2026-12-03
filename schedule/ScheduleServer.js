@@ -96,21 +96,18 @@ const calculationCurrentOverdueDays = async () => {
             if(d.invoice_containers_edi_discharge_date) {
               discharge_date = d.invoice_containers_edi_discharge_date
             }
-            let return_date = moment().format('DD/MM/YYYY')
-            // 只认 EDI 邮件写入的还箱日；人工在计算页录入的日期（MANUAL）不作为计价基准，
-            // 否则录一个免箱期内的日期就能把超期天数和金额都“洗”成 0。
-            let ediReturn = d.invoice_containers_actually_return_date && String(d.invoice_containers_edi_return_source || '').trim().toUpperCase() !== 'MANUAL'
-            if(ediReturn) {
-              return_date = d.invoice_containers_actually_return_date
-            }
+            // 已还箱：EDI 邮件写入或计算页人工录入的还箱日均作为计价基准；
+            // 完全没有还箱日的箱按“到今天”重算（规则②据此判断是否超 30 天）。
+            let hasReturn = !!d.invoice_containers_actually_return_date
+            let return_date = hasReturn ? d.invoice_containers_actually_return_date : moment().format('DD/MM/YYYY')
             let cal_result = await cal_config_srv.demurrageCalculation(free_days, discharge_date, return_date, d.invoice_masterbi_cargo_type, d.invoice_masterbi_destination.substring(0, 2), d.invoice_masterbi_carrier, d.invoice_containers_size, d.invoice_vessel_ata)
             if(cal_result.diff_days !== -1) {
               let overdue_con = await tb_container.findOne({'where': {'invoice_containers_id': d.invoice_containers_id}})
               if(overdue_con) {
                 overdue_con.invoice_containers_current_overdue_days = cal_result.overdue_days
-                // 已还箱未开票的判断重新计算后超期费是否一致,不一致则更新（同样只认 EDI 还箱日）
+                // 已还箱未开票的判断重新计算后超期费是否一致,不一致则更新
                 if(d.invoice_containers_edi_discharge_date 
-                    && ediReturn
+                    && hasReturn
                     && !d.invoice_containers_empty_return_invoice_date
                     && !d.invoice_containers_empty_return_receipt_date) {
                       if(cal_result.overdue_amount && overdue_con.invoice_containers_actually_return_overdue_amount && String(cal_result.overdue_amount) !== String(overdue_con.invoice_containers_actually_return_overdue_amount)) {
