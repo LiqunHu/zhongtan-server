@@ -428,12 +428,18 @@ const parseDateValue = v => {
 
 const DISCHARGE_CHECK_START = moment('2020-12-31', 'YYYY-MM-DD')
 
-// 该箱应缴纳的超期费（已还箱取实际金额，未还箱取应收金额，两者取大容错）
-const containerDueAmount = r => {
-  return Math.max(
-    parseAmount(r.invoice_containers_actually_return_overdue_amount),
-    parseAmount(r.invoice_containers_empty_return_overdue_amount)
-  )
+// 该箱应缴纳的超期费。
+// 业务口径（2026-12 确认）：实际金额 = 按 EDI 还箱日（含计算页手工录入的还箱日）计算出来的金额，
+// 因此已还箱一律以实际口径为准；不能和开票口径取大，否则开票金额虚高（开票早于还箱、或改过还箱日）
+// 的箱，客户按实际金额付清仍会被判欠费。
+// 实际口径还没算出来（免箱天/费率缺失、EDI 未回写）时退回开票口径兜底；
+// 未还箱没有实际口径，也用开票口径（即已开票的应收金额）。
+const containerDueAmount = (r, isReturned) => {
+  let invoiceAmount = parseAmount(r.invoice_containers_empty_return_overdue_amount)
+  if (!isReturned) return invoiceAmount
+  let actualRaw = r.invoice_containers_actually_return_overdue_amount
+  let hasActual = actualRaw !== null && actualRaw !== undefined && String(actualRaw).trim() !== ''
+  return hasActual ? parseAmount(actualRaw) : invoiceAmount
 }
 
 // 该箱已抵扣金额（收据 + 减免）
@@ -476,13 +482,13 @@ const isDemurrageCheckTarget = async (r, vesselCache) => {
 const evaluateOneContainer = async (r, vesselCache) => {
   if (!(await isDemurrageCheckTarget(r, vesselCache))) return null
 
-  let due = containerDueAmount(r)
+  let returnDate = parseDateValue(r.invoice_containers_actually_return_date)
+  let due = containerDueAmount(r, !!returnDate)
   let paid = containerPaidAmount(r)
   let unpaidOne = due - paid
   let hasReceipt = !!(r.invoice_containers_empty_return_date_receipt_no
     || r.invoice_containers_empty_return_date_receipt
     || parseAmount(r.invoice_containers_empty_return_overdue_amount_receipt) > 0)
-  let returnDate = parseDateValue(r.invoice_containers_actually_return_date)
   let receiptDate = parseDateValue(r.invoice_containers_empty_return_date_receipt)
   let declaredDays = parseAmount(r.invoice_containers_empty_return_overdue_days)
   // current_overdue_days 是每日任务按“免箱期至还箱日/今天”重算的天数；

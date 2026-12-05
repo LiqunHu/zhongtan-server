@@ -6,6 +6,70 @@ const opSrv = require('../../common/system/OperationPasswordServer')
 const cal_config_srv = require('../equipment/OverdueCalculationConfigServer')
 const tb_container_size = model.zhongtan_container_size
 
+/**
+ * 与客户黑名单判定同口径的金额计算（CustomerServer.evaluateOneContainer）：
+ * 已还箱 → 应缴 = EDI 实际口径（未算出时退回开票口径）；未还箱 → 应缴 = 开票口径。
+ * 已收 = 收据金额 + 减免金额。
+ * 原来 UNPAID 只比开票口径，导致“EDI 实际金额 > 开票金额”的箱（如 UETU5230918
+ * 实际 230 / 开票 200）在黑名单里被判欠 30，但统计页 UNPAID 清单查不到。
+ */
+const DUE_AMOUNT_SQL = `(CASE WHEN IFNULL(a.invoice_containers_actually_return_date,'') <> ''
+    THEN (CASE WHEN IFNULL(a.invoice_containers_actually_return_overdue_amount,'') <> ''
+      THEN IFNULL(a.invoice_containers_actually_return_overdue_amount,'')+0
+      ELSE IFNULL(a.invoice_containers_empty_return_overdue_amount,'')+0 END)
+    ELSE IFNULL(a.invoice_containers_empty_return_overdue_amount,'')+0 END)`
+const PAID_AMOUNT_SQL = `(IFNULL(a.invoice_containers_empty_return_overdue_amount_receipt,'')+0 + IFNULL(a.invoice_containers_empty_return_overdue_deduction,'')+0)`
+const UNPAID_SQL = ` and (a.invoice_containers_empty_return_invoice_date is null
+        or a.invoice_containers_empty_return_receipt_date is null
+        or a.invoice_containers_actually_return_date is null
+        or ${DUE_AMOUNT_SQL} > ${PAID_AMOUNT_SQL}) `
+
+const parseAmount = v => {
+  if (v === null || v === undefined || v === '') return 0
+  let n = parseFloat(String(v).replace(/,/g, '').trim())
+  return isNaN(n) ? 0 : n
+}
+
+/**
+ * 箱属性筛选：NORMAL（普通箱）/ SOC / AUCTION（拍卖箱）。
+ * SOC 与拍卖箱不参与黑名单锁定，但仍需在 UNPAID 清单里能筛出来核对。
+ */
+const appendContainerAttr = (queryStr, attr) => {
+  if (!attr) return queryStr
+  if (attr === 'SOC') {
+    return queryStr + ` and a.invoice_containers_type = 'S' `
+  }
+  if (attr === 'AUCTION') {
+    return queryStr + ` and IFNULL(a.invoice_containers_auction,'0') = '1' and a.invoice_containers_type != 'S' `
+  }
+  if (attr === 'NORMAL') {
+    return queryStr + ` and a.invoice_containers_type != 'S' and IFNULL(a.invoice_containers_auction,'0') != '1' `
+  }
+  return queryStr
+}
+
+// 行数据补充“实际应缴 / 已收 / 差额 / 箱属性 / 口径差异”，让页面能直接看出欠费来源
+const fillAmountFields = r => {
+  let actual = parseAmount(r.invoice_containers_actually_return_overdue_amount)
+  let invoice = parseAmount(r.invoice_containers_empty_return_overdue_amount)
+  let isReturned = !!(r.invoice_containers_actually_return_date && String(r.invoice_containers_actually_return_date).trim() !== '')
+  let actualRaw = r.invoice_containers_actually_return_overdue_amount
+  let hasActual = actualRaw !== null && actualRaw !== undefined && String(actualRaw).trim() !== ''
+  // 已还箱以 EDI 实际口径为准（未算出时退回开票口径），未还箱用开票口径
+  let due = isReturned && hasActual ? actual : invoice
+  let paid = parseAmount(r.invoice_containers_empty_return_overdue_amount_receipt) +
+    parseAmount(r.invoice_containers_empty_return_overdue_deduction)
+  r.invoice_containers_due_amount = Math.round(due * 100) / 100
+  r.invoice_containers_paid_amount = Math.round(paid * 100) / 100
+  r.invoice_containers_unpaid_balance = Math.round((due - paid) * 100) / 100
+  // 实际口径 - 开票口径：不为 0 说明开票后 EDI 还箱日变了，需要红冲/补收
+  r.invoice_containers_amount_gap = Math.round((actual - invoice) * 100) / 100
+  r.invoice_containers_attr = r.invoice_containers_type === 'S'
+    ? 'SOC'
+    : (String(r.invoice_containers_auction) === '1' ? 'AUCTIONED' : 'NORMAL')
+  return r
+}
+
 exports.initAct = async () => {
   let returnData = {}
   returnData['CONTAINER_SIZE'] = await tb_container_size.findAll({
@@ -16,6 +80,12 @@ exports.initAct = async () => {
     order: [['container_size_code', 'ASC']]
   })
   returnData['UPLOAD_STATE'] = GLBConfig.UPLOAD_STATE
+  // 箱属性筛选：SOC / 拍卖箱不参与锁定，但要在 UNPAID 清单里可查
+  returnData['CONTAINER_ATTR'] = [
+    { id: 'NORMAL', text: 'NORMAL' },
+    { id: 'SOC', text: 'SOC' },
+    { id: 'AUCTION', text: 'AUCTIONED' }
+  ]
   returnData['FREE_DAYS_RANGE'] = [
     '1-10',
     '11-60',
@@ -91,13 +161,15 @@ exports.searchAct = async req => {
         }
       }
     }
+    queryStr = appendContainerAttr(queryStr, doc.search_data.container_attr)
     if (doc.search_data.is_paid) {
       doc.search_data.is_overdue = '1'
       // 查询是否支付时只判断超期的
       if(doc.search_data.is_paid === '1') {
         queryStr += ` and (a.invoice_containers_empty_return_invoice_date is not null and a.invoice_containers_empty_return_receipt_date is not null ) `
       } else {
-        queryStr += ` and a.invoice_containers_type != 'S' and (a.invoice_containers_empty_return_invoice_date is null or a.invoice_containers_empty_return_receipt_date is null or a.invoice_containers_actually_return_date IS NULL or (IFNULL(a.invoice_containers_empty_return_overdue_amount,0) > (IFNULL(a.invoice_containers_empty_return_overdue_amount_receipt,0) + IFNULL(a.invoice_containers_empty_return_overdue_deduction,0))))  `
+        // 不再排除 SOC：SOC/拍卖箱不锁定，但要在 UNPAID 清单里体现，用 container_attr 筛选
+        queryStr += UNPAID_SQL
       }
     }
 
@@ -165,6 +237,7 @@ exports.searchAct = async req => {
       } else {
         d.invoice_containers_free_days = await cal_config_srv.queryContainerFreeDays(d.invoice_masterbi_cargo_type, d.invoice_masterbi_destination.substring(0, 2), d.invoice_masterbi_carrier, d.invoice_containers_size, d.invoice_vessel_ata)
       }
+      fillAmountFields(d)
     }
   }
   returnData.rows = result.data
@@ -222,13 +295,15 @@ exports.exportDataAct = async(req, res) => {
         }
       }
     }
+    queryStr = appendContainerAttr(queryStr, doc.search_data.container_attr)
     if (doc.search_data.is_paid) {
       doc.search_data.is_overdue = '1'
       // 查询是否支付时只判断超期的
       if(doc.search_data.is_paid === '1') {
         queryStr += ` and (a.invoice_containers_empty_return_invoice_date is not null and a.invoice_containers_empty_return_receipt_date is not null ) `
       } else {
-        queryStr += ` and a.invoice_containers_type != 'S' and (a.invoice_containers_empty_return_invoice_date is null or a.invoice_containers_empty_return_receipt_date is null or a.invoice_containers_actually_return_date IS NULL or (IFNULL(a.invoice_containers_empty_return_overdue_amount,0) > (IFNULL(a.invoice_containers_empty_return_overdue_amount_receipt,0) + IFNULL(a.invoice_containers_empty_return_overdue_deduction,0))))  `
+        // 不再排除 SOC：SOC/拍卖箱不锁定，但要在 UNPAID 清单里体现，用 container_attr 筛选
+        queryStr += UNPAID_SQL
       }
     }
     if (doc.search_data.is_overdue) {
@@ -341,11 +416,9 @@ exports.exportDataAct = async(req, res) => {
     if(r.invoice_containers_actually_return_date) {
       r.invoice_containers_actually_return_date = moment(r.invoice_containers_actually_return_date, 'DD/MM/YYYY').format('YYYY-MM-DD')
     }
-    if(r.invoice_containers_type === 'S') {
-      r.invoice_masterbi_demurrage_party = 'SOC'
-    } else if(r.invoice_containers_auction === '1') {
-      r.invoice_masterbi_demurrage_party = 'AUCTIONED'
-    }
+    // 箱属性单独成列（NORMAL/SOC/AUCTIONED），不再覆盖 Demurrage party，
+    // 否则导出里看不到滞期费付款方是谁。
+    fillAmountFields(r)
     renderData.push(r)
   }
 
