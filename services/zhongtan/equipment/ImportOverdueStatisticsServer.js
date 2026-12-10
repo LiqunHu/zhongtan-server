@@ -24,8 +24,18 @@ const UNPAID_SQL = ` and (a.invoice_containers_empty_return_invoice_date is null
         or a.invoice_containers_actually_return_date is null
         or ${DUE_AMOUNT_SQL} > ${PAID_AMOUNT_SQL}) `
 
-const parseAmount = v => {
-  if (v === null || v === undefined || v === '') return 0
+// 只取页面与导出实际用到的列：该表共 63 列，a.* 会让每次查询多传一倍以上数据
+const CONTAINER_SELECT_COLUMNS = `a.invoice_containers_id, a.invoice_vessel_id, a.invoice_containers_bl, a.invoice_containers_no,
+  a.invoice_containers_size, a.invoice_containers_type, a.invoice_containers_auction, a.invoice_containers_customer_id,
+  a.invoice_containers_current_overdue_days, a.invoice_containers_empty_return_overdue_free_days,
+  a.invoice_containers_empty_return_overdue_days, a.invoice_containers_empty_return_overdue_amount,
+  a.invoice_containers_empty_return_overdue_amount_receipt, a.invoice_containers_empty_return_overdue_deduction,
+  a.invoice_containers_empty_return_invoice_date, a.invoice_containers_empty_return_receipt_date,
+  a.invoice_containers_empty_return_date, a.invoice_containers_actually_return_date,
+  a.invoice_containers_actually_return_overdue_days, a.invoice_containers_actually_return_overdue_amount,
+  a.invoice_containers_edi_discharge_date`
+
+const parseAmount = v => {  if (v === null || v === undefined || v === '') return 0
   let n = parseFloat(String(v).replace(/,/g, '').trim())
   return isNaN(n) ? 0 : n
 }
@@ -109,7 +119,7 @@ exports.initAct = async () => {
 exports.searchAct = async req => {
   let doc = common.docValidate(req)
   let returnData = {}
-  let queryStr = ` SELECT a.*, b.invoice_vessel_name, b.invoice_vessel_voyage, b.invoice_vessel_ata, b.invoice_vessel_atd, b.invoice_vessel_eta, c.invoice_masterbi_id, c.invoice_masterbi_cargo_type, c.invoice_masterbi_destination, c.invoice_masterbi_carrier, c.invoice_masterbi_consignee_name, d.user_name as invoice_masterbi_demurrage_party, e.user_name AS invoice_masterbi_deposit_party 
+  let queryStr = ` SELECT ${CONTAINER_SELECT_COLUMNS}, b.invoice_vessel_name, b.invoice_vessel_voyage, b.invoice_vessel_ata, b.invoice_vessel_atd, b.invoice_vessel_eta, c.invoice_masterbi_id, c.invoice_masterbi_cargo_type, c.invoice_masterbi_destination, c.invoice_masterbi_carrier, c.invoice_masterbi_consignee_name, d.user_name as invoice_masterbi_demurrage_party, e.user_name AS invoice_masterbi_deposit_party 
   from tbl_zhongtan_invoice_containers a LEFT JOIN tbl_zhongtan_invoice_vessel b ON a.invoice_vessel_id = b.invoice_vessel_id AND b.state = '1' 
   LEFT JOIN tbl_zhongtan_invoice_masterbl c ON a.invoice_containers_bl = c.invoice_masterbi_bl AND c.state = '1' AND c.invoice_vessel_id = a.invoice_vessel_id 
   LEFT JOIN tbl_common_user d ON a.invoice_containers_customer_id = d.user_id 
@@ -246,8 +256,9 @@ exports.searchAct = async req => {
 
 
 exports.exportDataAct = async(req, res) => {
+  let tStart = Date.now()
   let doc = common.docValidate(req)
-  let queryStr = ` SELECT a.*, b.invoice_vessel_name, b.invoice_vessel_voyage, b.invoice_vessel_ata, b.invoice_vessel_atd, b.invoice_vessel_eta, c.invoice_masterbi_id, c.invoice_masterbi_cargo_type, c.invoice_masterbi_destination, c.invoice_masterbi_carrier, c.invoice_masterbi_consignee_name, d.user_name as invoice_masterbi_demurrage_party, e.user_name AS invoice_masterbi_deposit_party 
+  let queryStr = ` SELECT ${CONTAINER_SELECT_COLUMNS}, b.invoice_vessel_name, b.invoice_vessel_voyage, b.invoice_vessel_ata, b.invoice_vessel_atd, b.invoice_vessel_eta, c.invoice_masterbi_id, c.invoice_masterbi_cargo_type, c.invoice_masterbi_destination, c.invoice_masterbi_carrier, c.invoice_masterbi_consignee_name, d.user_name as invoice_masterbi_demurrage_party, e.user_name AS invoice_masterbi_deposit_party 
   from tbl_zhongtan_invoice_containers a LEFT JOIN tbl_zhongtan_invoice_vessel b ON a.invoice_vessel_id = b.invoice_vessel_id AND b.state = '1' 
   LEFT JOIN tbl_zhongtan_invoice_masterbl c ON a.invoice_containers_bl = c.invoice_masterbi_bl AND c.state = '1' AND c.invoice_vessel_id = a.invoice_vessel_id 
   LEFT JOIN tbl_common_user d ON a.invoice_containers_customer_id = d.user_id 
@@ -362,48 +373,29 @@ exports.exportDataAct = async(req, res) => {
   queryStr = queryStr + ' ORDER BY b.invoice_vessel_id DESC, a.invoice_containers_bl, a.invoice_containers_no'
   let result = await model.simpleSelect(queryStr, replacements)
   let renderData = []
-  let calFreeDays = []
+  // 免费天数按 货种|目的港|船司|箱型|ATA 建索引，避免原来双重循环逐行比对（大区间时是十几亿次比较）
+  let freeDaysKey = r => [
+    r.invoice_masterbi_cargo_type,
+    r.invoice_masterbi_destination,
+    r.invoice_masterbi_carrier,
+    r.invoice_containers_size,
+    r.invoice_vessel_ata
+  ].join('|')
+  let freeDaysMap = new Map()
   for (let r of result) {
-    if(r.invoice_masterbi_destination) {
-      let cal = true
-      for(let c of calFreeDays) {
-        if(c.invoice_masterbi_cargo_type === r.invoice_masterbi_cargo_type 
-          && c.invoice_masterbi_destination === r.invoice_masterbi_destination
-          && c.invoice_masterbi_carrier === r.invoice_masterbi_carrier
-          && c.invoice_containers_size === r.invoice_containers_size
-          && c.invoice_vessel_ata === r.invoice_vessel_ata && c.cal_free_days) {
-            cal = false
-            break
-        }
-      }
-      if(cal) {
-        let free_days = await cal_config_srv.queryContainerFreeDays(r.invoice_masterbi_cargo_type, r.invoice_masterbi_destination.substring(0, 2), r.invoice_masterbi_carrier, r.invoice_containers_size, r.invoice_vessel_ata)
-        if(free_days) {
-          calFreeDays.push({
-            invoice_masterbi_cargo_type: r.invoice_masterbi_cargo_type,
-            invoice_masterbi_destination: r.invoice_masterbi_destination,
-            invoice_masterbi_carrier: r.invoice_masterbi_carrier,
-            invoice_containers_size: r.invoice_containers_size,
-            invoice_vessel_ata: r.invoice_vessel_ata,
-            cal_free_days: free_days
-          })
-        }
-      }
-    }
+    if (!r.invoice_masterbi_destination) continue
+    let k = freeDaysKey(r)
+    if (freeDaysMap.has(k)) continue
+    let free_days = await cal_config_srv.queryContainerFreeDays(r.invoice_masterbi_cargo_type, r.invoice_masterbi_destination.substring(0, 2), r.invoice_masterbi_carrier, r.invoice_containers_size, r.invoice_vessel_ata)
+    freeDaysMap.set(k, free_days || 0)
   }
   for (let r of result) {
     if(r.invoice_containers_empty_return_overdue_free_days) {
       r.invoice_containers_free_days = r.invoice_containers_empty_return_overdue_free_days
     } else {
-      for(let c of calFreeDays) {
-        if(c.invoice_masterbi_cargo_type === r.invoice_masterbi_cargo_type 
-          && c.invoice_masterbi_destination === r.invoice_masterbi_destination
-          && c.invoice_masterbi_carrier === r.invoice_masterbi_carrier
-          && c.invoice_containers_size === r.invoice_containers_size
-          && c.invoice_vessel_ata === r.invoice_vessel_ata && c.cal_free_days) {
-            r.invoice_containers_free_days = c.cal_free_days
-            break
-        }
+      let free_days = freeDaysMap.get(freeDaysKey(r))
+      if (free_days) {
+        r.invoice_containers_free_days = free_days
       }
     }
     r.discharge_date = r.invoice_vessel_ata
@@ -424,6 +416,8 @@ exports.exportDataAct = async(req, res) => {
 
   let filepath = await common.ejs2xlsx('OverdueTemplate.xlsx', renderData)
 
+  // eslint-disable-next-line no-console
+  console.log(`[OverdueStatistics] export rows=${result.length} freeDaysKeys=${freeDaysMap.size} cost=${Date.now() - tStart}ms`)
   res.sendFile(filepath)
 }
 

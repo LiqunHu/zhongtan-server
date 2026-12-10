@@ -156,6 +156,7 @@ exports.addAct = async req => {
       })
     }
   }
+  exports.clearRuleCache()
   return common.success()
 }
 
@@ -220,6 +221,7 @@ exports.modifyAct = async req => {
     obj.overdue_charge_currency = doc.new.overdue_charge_currency
     obj.overdue_charge_enabled_date = overdue_charge_enabled_date
     await obj.save()
+    exports.clearRuleCache()
     return common.success()
   } else {
     return common.error('equipment_02')
@@ -238,6 +240,7 @@ exports.deleteAct = async req => {
   if (obj) {
     obj.state = GLBConfig.DISABLE
     await obj.save()
+    exports.clearRuleCache()
     return common.success()
   } else {
     return common.error('equipment_02')
@@ -300,15 +303,146 @@ exports.recalculateAct = async req => {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 超期费规则内存缓存
+// 规则表只有几千行，但统计页/导出对十几万箱逐行做相关子查询，会被放大成上亿次比较。
+// 这里把 state=1 的规则整表读进内存（保持原 SQL 的排序），按
+// 业务类型+货种+港口+船司+箱型 分桶，日期筛选逐行照搬 queryDemurrageRulesFromDb 的逻辑。
+// 缓存 60 秒；加载失败时自动回退到原 SQL 查询，保证行为不变。
+// ---------------------------------------------------------------------------
+const RULE_CACHE_TTL = 60 * 1000
+let ruleCacheAt = 0
+let ruleBuckets = null
+let ruleSizeMap = null
+let ruleCacheLoading = null
+
+const buildRuleCache = async () => {
+  let rows = await model.simpleSelect(
+    `SELECT * FROM tbl_zhongtan_overdue_charge_rule WHERE state = ? ORDER BY overdue_charge_enabled_date DESC, overdue_charge_min_day DESC`,
+    [GLBConfig.ENABLE]
+  )
+  let sizeRows = await tb_container_size.findAll({
+    attributes: ['container_size_code', 'container_size_name'],
+    where: { state: GLBConfig.ENABLE }
+  })
+  let sizeMap = new Map()
+  for (let s of sizeRows) {
+    if (s.container_size_code) sizeMap.set(String(s.container_size_code), s.container_size_code)
+    if (s.container_size_name) sizeMap.set(String(s.container_size_name), s.container_size_code)
+  }
+  let buckets = new Map()
+  for (let r of rows) {
+    let bt = r.overdue_charge_business_type || 'I'
+    let key = [
+      bt,
+      r.overdue_charge_cargo_type || '',
+      bt === 'I' ? (r.overdue_charge_discharge_port || '') : '',
+      r.overdue_charge_carrier || '',
+      r.overdue_charge_container_size || ''
+    ].join('|')
+    let arr = buckets.get(key)
+    if (!arr) {
+      arr = []
+      buckets.set(key, arr)
+    }
+    arr.push(r)
+  }
+  ruleSizeMap = sizeMap
+  ruleBuckets = buckets
+  ruleCacheAt = Date.now()
+}
+
 /**
- * 查询箱超期费规则
+ * 规则发生增/改/删后立即失效缓存，避免最长 60 秒的延迟
+ */
+exports.clearRuleCache = () => {
+  ruleBuckets = null
+  ruleSizeMap = null
+  ruleCacheAt = 0
+}
+
+const ensureRuleCache = async () => {
+  if (ruleBuckets && Date.now() - ruleCacheAt < RULE_CACHE_TTL) return true
+  if (!ruleCacheLoading) {
+    ruleCacheLoading = buildRuleCache()
+      .catch(() => {
+        ruleBuckets = null
+        return null
+      })
+      .then(ret => {
+        ruleCacheLoading = null
+        return ret
+      })
+  }
+  await ruleCacheLoading
+  return !!ruleBuckets
+}
+
+// 与 queryDemurrageRulesFromDb 的日期筛选逻辑保持一致：取 <= enabled_date 的最近一档启用日期
+const pickRuleByEnabledDate = (rules, enabled_date) => {
+  let enabledDates = []
+  for (let a of rules) {
+    if (a.overdue_charge_enabled_date && enabledDates.indexOf(a.overdue_charge_enabled_date) < 0) {
+      enabledDates.push(a.overdue_charge_enabled_date)
+    }
+  }
+  let baseEnabledDate = ''
+  if (enabled_date && enabledDates.length > 0) {
+    for (let d of enabledDates) {
+      if (moment(enabled_date, 'DD/MM/YYYY').isSameOrAfter(moment(d))) {
+        baseEnabledDate = d
+        break
+      }
+    }
+  }
+  let retChargeRules = []
+  if (baseEnabledDate) {
+    for (let a of rules) {
+      if (a.overdue_charge_enabled_date && moment(baseEnabledDate).isSame(moment(a.overdue_charge_enabled_date))) {
+        retChargeRules.push(a)
+      }
+    }
+  } else {
+    for (let a of rules) {
+      if (!a.overdue_charge_enabled_date) {
+        retChargeRules.push(a)
+      }
+    }
+  }
+  return retChargeRules
+}
+
+/**
+ * 查询箱超期费规则（内存缓存优先，异常时回退数据库）
+ */
+exports.queryDemurrageRules = async (cargo_type, discharge_port, carrier, container_type, enabled_date, business_type = 'I') => {
+  let cacheReady = await ensureRuleCache()
+  if (cacheReady) {
+    let sizeCode = ruleSizeMap.get(String(container_type))
+    if (!sizeCode) return []
+    let key = [
+      business_type,
+      cargo_type || '',
+      business_type === 'I' ? (discharge_port || '') : '',
+      carrier || '',
+      sizeCode
+    ].join('|')
+    let rules = ruleBuckets.get(key)
+    if (!rules || rules.length === 0) return []
+    return pickRuleByEnabledDate(rules, enabled_date)
+  }
+  return exports.queryDemurrageRulesFromDb(cargo_type, discharge_port, carrier, container_type, enabled_date, business_type)
+}
+
+/**
+ * 查询箱超期费规则（直接查库，原始实现，作为缓存不可用时的回退）
  * @param {*} cargo_type 
  * @param {*} discharge_port 
  * @param {*} carrier 
  * @param {*} container_type 
  * @param {*} enabled_date 
  */
-exports.queryDemurrageRules = async (cargo_type, discharge_port, carrier, container_type, enabled_date, business_type = 'I') => {
+exports.queryDemurrageRulesFromDb = async (cargo_type, discharge_port, carrier, container_type, enabled_date, business_type = 'I') => {
   // if(!business_type) {
   //   business_type = 'I'
   // }
