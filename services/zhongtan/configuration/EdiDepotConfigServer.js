@@ -19,9 +19,7 @@ exports.searchAct = async req => {
 
   if (doc.search_text) {
     queryStr += ' and edi_depot_name like ?'
-    let search_text = '%' + doc.search_text + '%'
-    replacements.push(search_text)
-    replacements.push(search_text)
+    replacements.push('%' + doc.search_text + '%')
   }
 
   let result = await model.queryWithCount(doc, queryStr, replacements)

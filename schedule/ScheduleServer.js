@@ -298,16 +298,32 @@ const calculationExportShipmentFee = async () => {
 }
 
 // EDI 读取：上一轮没跑完就跳过本轮，避免两个会话抢同一批邮件（这是漏读的诱因之一）
+// 注意：这是进程内锁，一旦某一轮的 await 卡死（邮件服务器静默断连），
+// 原来只有重启进程才能恢复，会出现"整天不打日志、每5分钟一条跳过"的静默停摆
 let ediRunning = false
+let ediRunningSince = 0
+let ediLastDoneAt = 0
+let ediRunSeq = 0
 let ediZeroReadCount = 0
+let ediStaleAlerted = false
+
+// 锁兜底：超过整轮上限还没结束就判定卡死，强制作废锁交给下一轮重来
+const EDI_RUN_TIMEOUT = Number((config.ediMail && config.ediMail.runTimeout) || 900000)
+// 超过这个时长没完成任何一轮，说明已经停摆，发告警
+const EDI_STALE_LIMIT = Number((config.ediMail && config.ediMail.staleLimit) || 1800000)
+// 整轮上限之外的宽限期：留给 readEdiMail 自己的看门狗先收尾
+const EDI_RUN_GRACE = Number((config.ediMail && config.ediMail.runGrace) || 300000)
 
 const sendEdiAlert = async (subject, text) => {
   try {
-    const reportTo = (config.ediMail && config.ediMail.reportTo) || ''
+    // 收件人优先取 config.ediMail.reportTo；没配就退到 EDI/堆存单外发一直在用的密送邮箱，
+    // 不再出现"配了告警但没人收到"的情况
+    const reportTo = (config.ediMail && config.ediMail.reportTo) || GLBConfig.EDI_EMAIL_BLIND_CARBON_COPY || ''
     if (!reportTo) {
       return
     }
-    await Mail.sendMail(reportTo, subject, text)
+    // 这个邮箱平时会收到大量 EDI 抄送，标题加前缀便于过滤出告警
+    await Mail.sendMail(reportTo, '【EDI告警】' + subject, text)
   } catch (e) {
     logger.error('EDI告警邮件发送失败: ' + (e && e.message))
   }
@@ -340,11 +356,43 @@ const readEdiPendingSchedule = async () => {
 }
 
 const readEdiMailSchedule = async () => {
+  const now = Date.now()
   if (ediRunning) {
-    logger.warn('EDI读取上一轮尚未结束，跳过本轮')
-    return
+    const runningMs = now - ediRunningSince
+    if (runningMs > EDI_RUN_TIMEOUT + EDI_RUN_GRACE) {
+      // 超过整轮上限 5 分钟仍未结束：判定为卡死（readEdiMail 自身看门狗也失效），
+      // 强制作废锁，让本轮重新开始；不再需要人工重启进程
+      logger.error('EDI读取已卡死 ' + Math.round(runningMs / 60000) + ' 分钟，强制释放运行锁')
+      await sendEdiAlert(
+        'EDI读取任务卡死，已自动释放运行锁',
+        '时间: ' + moment().format('YYYY-MM-DD HH:mm:ss') +
+        '\n已运行: ' + Math.round(runningMs / 60000) + ' 分钟' +
+        '\n已强制释放运行锁，请检查邮箱连接状态与 edi_mail_cursor 是否推进'
+      )
+      ediRunning = false
+      ediRunningSince = 0
+    } else {
+      logger.warn('EDI读取上一轮尚未结束(' + Math.round(runningMs / 1000) + 's)，跳过本轮')
+      // 长时间没有任何一轮跑完 = 已停摆，不能只靠人看日志
+      if (!ediStaleAlerted && ediLastDoneAt && now - ediLastDoneAt > EDI_STALE_LIMIT) {
+        ediStaleAlerted = true
+        const idleMin = Math.round((now - ediLastDoneAt) / 60000)
+        logger.error('EDI读取已 ' + idleMin + ' 分钟没有完成任何一轮，疑似停摆')
+        await sendEdiAlert(
+          'EDI读取长时间无进展',
+          '时间: ' + moment().format('YYYY-MM-DD HH:mm:ss') +
+          '\n已 ' + idleMin + ' 分钟没有完成任何一轮' +
+          '\n请检查 edi_mail_cursor 游标与 EDI 邮箱连接'
+        )
+      }
+      return
+    }
   }
   ediRunning = true
+  ediRunningSince = Date.now()
+  // 强制释放锁时旧轮可能还在内存里挂着，它稍后收尾时不能把新一轮的锁也清掉
+  const myRunId = ++ediRunSeq
+  const ownsLock = () => ediRunSeq === myRunId
   try {
     logger.error('颤抖吧，要开始读取EDI文件了')
     let ediDepots = await tb_edi_depot.findAll({
@@ -354,7 +402,12 @@ const readEdiMailSchedule = async () => {
     })
     if(ediDepots && ediDepots.length > 0) {
       const stats = await ediMail.readEdiMail(ediDepots)
-      if (stats && stats.total === 0) {
+      if (stats && stats.error) {
+        // 连不上邮箱 / 超时中断属于"本轮失败"，不能算成"没有新邮件"，否则会误报
+        logger.error('EDI本轮读取失败: ' + stats.error + ' cost=' + stats.cost + 'ms')
+      } else if (stats && stats.aborted) {
+        logger.warn('EDI本轮因超时提前结束，已读 ' + stats.mails + ' 封，剩余留待下一轮')
+      } else if (stats && stats.total === 0) {
         ediZeroReadCount++
         if (ediZeroReadCount >= 2) {
           logger.warn('EDI连续 ' + ediZeroReadCount + ' 轮没有读到邮件，请检查邮箱与发件方')
@@ -370,10 +423,20 @@ const readEdiMailSchedule = async () => {
   } catch (error) {
     logger.error(error)
   } finally {
-    ediRunning = false
+    // 只有锁的持有者才能释放；被强制作废的旧轮收尾时不能动新一轮的锁
+    if (ownsLock()) {
+      ediRunning = false
+      ediRunningSince = 0
+      ediLastDoneAt = Date.now()
+      ediStaleAlerted = false
+    } else {
+      logger.warn('上一轮EDI读取已超时作废，本次收尾不再释放运行锁')
+    }
   }
   // 本轮读取结束、锁已释放后再接力回填；不 await，回填慢也不会拖住下一轮读取
-  runEdiPending().catch(function () {})
+  if (ownsLock()) {
+    runEdiPending().catch(function () {})
+  }
 }
 
 // 每日汇总：把昨天的读取/失败/待匹配情况发出来，避免再靠人盯日志

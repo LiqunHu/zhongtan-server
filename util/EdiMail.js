@@ -37,6 +37,12 @@ const EDI_CFG = Object.assign({
   // 原来硬编码 5 轮（25 分钟），箱/舱单常滞后数小时才录入，等于直接丢数据
   pendingMaxRetry: 288,
   keepArchiveDays: 90,
+  // 超时兜底（毫秒）：node-imap 在连接被静默掐断时既不报错也不回调，
+  // 任何一个 await 悬住都会把 ScheduleServer 里的运行锁一起锁死，只能重启进程
+  openTimeout: 60000, // 建连 + 登录 + 打开收件箱
+  cmdTimeout: 60000, // 单条 IMAP 命令（search / addFlags）
+  fetchTimeout: 120000, // 单封邮件拉取
+  runTimeout: 900000, // 整轮上限，超过强制断连并退出本轮
   reportTo: ''
 }, config.ediMail || {})
 
@@ -57,7 +63,31 @@ const REASON = {
   PROFORMA_NOT_FOUND: '3'
 }
 
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+// 给任意 Promise 加超时：超时即 reject，避免上层 await 永久悬挂
+const withTimeout = (promise, ms, label) => {
+  const limit = Number(ms || 0)
+  if (!limit || limit <= 0) {
+    return promise
+  }
+  let timer = null
+  const guard = new Promise((resolve, reject) => {
+    timer = setTimeout(() => reject(new Error((label || '操作') + ' 超时 ' + limit + 'ms')), limit)
+    if (timer.unref) {
+      timer.unref()
+    }
+  })
+  return Promise.race([promise, guard]).finally(() => {
+    if (timer) {
+      clearTimeout(timer)
+    }
+  })
+}
+
+// 连接已断（broken 已 reject）时立刻失败，不必等满超时
+const guarded = (promise, broken, ms, label) => {
+  const raced = broken ? Promise.race([promise, broken]) : promise
+  return withTimeout(raced, ms, label)
+}
 
 const safeMoment = (value, format) => {
   if (value === undefined || value === null || value === '') {
@@ -68,16 +98,34 @@ const safeMoment = (value, format) => {
 }
 
 // 每轮独立连接，用完必关：原先模块级单例连接既不 end()，又每轮重复注册监听
+// 三个出口都必须能 settle（成功 / 出错 / 超时），否则外层运行锁无法释放
 const openBox = readOnly => new Promise((resolve, reject) => {
   const options = Object.assign({}, config.sysEdiMailConfig)
   options.tlsOptions = options.tlsOptions || { rejectUnauthorized: false }
+  // node-imap 自带的超时只覆盖到登录，显式给上，避免默认值缺失时静默等死
+  options.connTimeout = options.connTimeout || EDI_CFG.openTimeout
+  options.authTimeout = options.authTimeout || EDI_CFG.openTimeout
   const imap = new Imap(options)
   let settled = false
+  let timer = null
+  // 连接建立之后再断掉时，用它把错误抛给正在等回调的 search / fetch
+  let rejectBroken = null
+  const broken = new Promise((resolve, rejectBrokenFn) => {
+    rejectBroken = rejectBrokenFn
+  })
+  broken.catch(() => {})
+  const clearTimer = () => {
+    if (timer) {
+      clearTimeout(timer)
+      timer = null
+    }
+  }
   const fail = err => {
     if (settled) {
       return
     }
     settled = true
+    clearTimer()
     try {
       imap.end()
     } catch (e) {
@@ -85,14 +133,30 @@ const openBox = readOnly => new Promise((resolve, reject) => {
     }
     reject(err)
   }
+  timer = setTimeout(() => fail(new Error('打开EDI邮箱超时 ' + EDI_CFG.openTimeout + 'ms')), EDI_CFG.openTimeout)
+  if (timer.unref) {
+    timer.unref()
+  }
   imap.once('ready', () => {
-    imap.on('error', err => logger.error('EDI IMAP连接异常: ' + (err && err.message)))
+    // ready 之后 once('error', fail) 已失效，只记日志会让正在 await 的命令永远不返回
+    imap.on('error', err => {
+      logger.error('EDI IMAP连接异常: ' + (err && err.message))
+      if (settled && rejectBroken) {
+        rejectBroken(err || new Error('IMAP连接异常'))
+      }
+    })
+    imap.once('end', () => {
+      if (settled && rejectBroken) {
+        rejectBroken(new Error('IMAP连接已断开'))
+      }
+    })
     imap.openBox('INBOX', readOnly, (err, box) => {
       if (err) {
         return fail(err)
       }
       settled = true
-      resolve({ imap: imap, box: box })
+      clearTimer()
+      resolve({ imap: imap, box: box, broken: broken })
     })
   })
   imap.once('error', fail)
@@ -1119,7 +1183,7 @@ const handleMail = async (imap, uid, ediDepots, options) => {
   const stats = { ok: true, attachments: 0, okCount: 0, failCount: 0, pendingCount: 0, ignoreCount: 0, nodepotCount: 0, skipCount: 0 }
   let mail
   try {
-    mail = await fetchMail(imap, uid)
+    mail = await guarded(fetchMail(imap, uid), options && options.broken, EDI_CFG.fetchTimeout, '拉取邮件 uid=' + uid)
   } catch (e) {
     logger.error('EDI邮件拉取失败 uid=' + uid + ': ' + e.message)
     stats.ok = false
@@ -1228,9 +1292,25 @@ const readEdiMail = async (ediDepots, options) => {
     cost: 0
   }
   let imap = null
+  let aborted = false
+  let watchdog = null
+  // 整轮看门狗：真出现无法超时的挂起时，最迟在这里断连退出，保证运行锁能释放
+  if (Number(EDI_CFG.runTimeout) > 0) {
+    watchdog = setTimeout(() => {
+      aborted = true
+      logger.error('EDI读取整轮超时 ' + EDI_CFG.runTimeout + 'ms，强制断开邮箱连接并结束本轮')
+      if (imap) {
+        closeBox(imap)
+      }
+    }, Number(EDI_CFG.runTimeout))
+    if (watchdog.unref) {
+      watchdog.unref()
+    }
+  }
   try {
     const opened = await openBox(false)
     imap = opened.imap
+    const broken = opened.broken
     const box = opened.box || {}
     const uidvalidity = Number(box.uidvalidity || 0)
     const uidnext = Number(box.uidnext || 0)
@@ -1242,10 +1322,10 @@ const readEdiMail = async (ediDepots, options) => {
         const wanted = options.uids.map(Number).filter(n => n > 0)
         const min = Math.min.apply(null, wanted)
         const max = Math.max.apply(null, wanted)
-        const found = await searchUids(imap, [['UID', min + ':' + max]])
+        const found = await guarded(searchUids(imap, [['UID', min + ':' + max]]), broken, EDI_CFG.cmdTimeout, '搜索邮件')
         uids = found.filter(uid => wanted.indexOf(Number(uid)) >= 0)
       } else {
-        uids = await searchUids(imap, ['ALL'])
+        uids = await guarded(searchUids(imap, ['ALL']), broken, EDI_CFG.cmdTimeout, '搜索邮件')
       }
     } else {
       const cursor = await getCursor(EDI_CFG.mailbox)
@@ -1256,7 +1336,7 @@ const readEdiMail = async (ediDepots, options) => {
       // 注意：必须先判断"首次(0)"，再判断"UIDVALIDITY 变化"，否则首次行会被
       // 变化分支改写成 uidvalidity=真实值 + last_uid=0，导致从第一封开始全量重放
       if (curUidValidity === 0) {
-        const all = await searchUids(imap, ['ALL'])
+        const all = await guarded(searchUids(imap, ['ALL']), broken, EDI_CFG.cmdTimeout, '搜索邮件')
         lastUid = all.length ? Number(all[all.length - 1]) : 0
         cursor.cursor_uidvalidity = uidvalidity
         cursor.cursor_last_uid = lastUid
@@ -1271,12 +1351,12 @@ const readEdiMail = async (ediDepots, options) => {
       }
       let incremental = []
       try {
-        incremental = await searchUids(imap, [['UID', (lastUid + 1) + ':*']])
+        incremental = await guarded(searchUids(imap, [['UID', (lastUid + 1) + ':*']]), broken, EDI_CFG.cmdTimeout, '增量搜索')
       } catch (e) {
         logger.error('EDI增量搜索失败，退化为UNSEEN: ' + e.message)
       }
       // UNSEEN 兜底：包揽"上轮处理失败"和"被别的会话抢先标已读"的漏读邮件
-      const unseen = await searchUids(imap, ['UNSEEN'])
+      const unseen = await guarded(searchUids(imap, ['UNSEEN']), broken, EDI_CFG.cmdTimeout, '搜索未读邮件')
       const merged = []
       incremental.forEach(uid => {
         const n = Number(uid)
@@ -1315,8 +1395,13 @@ const readEdiMail = async (ediDepots, options) => {
 
     let lastOkUid = 0
     for (let i = 0; i < uids.length; i++) {
+      if (aborted) {
+        logger.error('EDI读取已超时中止，剩余 ' + (uids.length - i) + ' 封留待下一轮')
+        stats.aborted = true
+        break
+      }
       const uid = uids[i]
-      const result = await handleMail(imap, uid, ediDepots, { uidvalidity: uidvalidity })
+      const result = await handleMail(imap, uid, ediDepots, { uidvalidity: uidvalidity, broken: broken })
       stats.mails++
       stats.attachments += result.attachments || 0
       stats.ok += result.okCount || 0
@@ -1328,9 +1413,9 @@ const readEdiMail = async (ediDepots, options) => {
         lastOkUid = uid
         if (markSeen) {
           try {
-            await new Promise(resolve => {
+            await guarded(new Promise(resolve => {
               imap.addFlags([uid], ['\\Seen'], () => resolve())
-            })
+            }), broken, EDI_CFG.cmdTimeout, '标记已读 uid=' + uid)
           } catch (e) {
             logger.error('EDI标记已读失败 uid=' + uid + ': ' + e.message)
           }
@@ -1361,9 +1446,15 @@ const readEdiMail = async (ediDepots, options) => {
     return stats
   } catch (e) {
     stats.cost = Date.now() - startedAt
-    logger.error('EDI读取任务失败: ' + (e && e.message))
+    // 带上 error 标记：调用方据此区分"本轮整体失败"和"真的没有新邮件"
+    stats.error = (e && e.message) || '未知错误'
+    logger.error('EDI读取任务失败: ' + stats.error)
     return stats
   } finally {
+    if (watchdog) {
+      clearTimeout(watchdog)
+      watchdog = null
+    }
     if (imap) {
       closeBox(imap)
     }
