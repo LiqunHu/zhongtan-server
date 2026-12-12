@@ -409,22 +409,9 @@ const parseAmount = v => {
   return isNaN(n) ? 0 : n
 }
 
-/**
- * 日期字段同样是 varchar，历史上存在 DD/MM/YYYY、YYYY-MM-DD 混用。
- */
-const parseDateValue = v => {
-  if (!v) return null
-  if (moment.isMoment(v)) return v.clone()
-  let s = String(v).trim()
-  if (!s) return null
-  let formats = ['DD/MM/YYYY', 'YYYY-MM-DD', 'YYYY/MM/DD', 'DD-MM-YYYY', 'DD/MM/YY', 'YYYY-MM-DD HH:mm:ss']
-  for (let f of formats) {
-    let m = moment(s, f, true)
-    if (m.isValid()) return m
-  }
-  let m = moment(s)
-  return m.isValid() ? m : null
-}
+// 日期字段同样是 varchar，历史上存在 DD/MM/YYYY、YYYY-MM-DD 混用，
+// 还混着上游 format 出来的字面量 "Invalid date"，统一交给 DateUtil 处理
+const parseDateValue = require('../../../util/DateUtil').parseDateValue
 
 const DISCHARGE_CHECK_START = moment('2020-12-31', 'YYYY-MM-DD')
 

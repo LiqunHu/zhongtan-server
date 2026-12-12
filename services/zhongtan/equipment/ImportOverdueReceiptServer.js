@@ -7,6 +7,10 @@ const model = require('../../../app/model')
 const seq = require('../../../util/Sequence')
 const customer_srv = require('../../zhongtan/configuration/CustomerServer')
 
+// 日期字段是 varchar，历史上混着 DD/MM/YYYY、YYYY-MM-DD，以及上游 format 出来的字面量
+// "Invalid date"。只放行能解析的写法，其余一律当空，避免脏值继续往箱表扩散。
+const normalizeDate = require('../../../util/DateUtil').normalizeDate
+
 
 const tb_user = model.common_user
 const tb_bl = model.zhongtan_invoice_masterbl
@@ -223,7 +227,8 @@ exports.doReceiptAct = async req => {
       })
       con.invoice_containers_empty_return_receipt_date = curDate
       con.invoice_containers_empty_return_receipt_release_date = curDate
-      con.invoice_containers_empty_return_date_receipt = incon.overdue_invoice_containers_return_date
+      // 收据表里的还箱日偶尔是上游格式化出来的字面量 "Invalid date"，不能再往箱表搬
+      con.invoice_containers_empty_return_date_receipt = normalizeDate(incon.overdue_invoice_containers_return_date)
       con.invoice_containers_empty_return_overdue_days_receipt = incon.overdue_invoice_containers_overdue_days
       con.invoice_containers_empty_return_overdue_amount_receipt = incon.overdue_invoice_containers_overdue_amount
       con.invoice_containers_empty_return_date_receipt_no = receipt_no

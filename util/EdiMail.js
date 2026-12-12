@@ -560,7 +560,13 @@ const updateContainerEdi = async (ediData, options) => {
   if (!ediData.ediDate || String(ediData.ediDate).length < 8) {
     return { result: 'skip', reason: 'EDI日期为空' }
   }
-  const ediDay = moment(String(ediData.ediDate).substring(0, 8), 'YYYYMMDD').format('DD/MM/YYYY')
+  // 非法日期不能格式化落库：moment 的 invalid 值 format 出来是字面量 "Invalid date"，
+  // 会被当成日期字符串存进 varchar 字段，下游解析时一路告警
+  const ediDayMoment = moment(String(ediData.ediDate).substring(0, 8), 'YYYYMMDD', true)
+  if (!ediDayMoment.isValid()) {
+    return { result: 'skip', reason: 'EDI日期非法:' + ediData.ediDate }
+  }
+  const ediDay = ediDayMoment.format('DD/MM/YYYY')
 
   if (isWharf && isWharf === GLBConfig.ENABLE) {
     if (ediType === '34' || ediType === '46') {

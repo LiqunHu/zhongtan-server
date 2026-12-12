@@ -12,6 +12,7 @@ const freight_srv = require('../logistics/ShipmentListServer')
 const customer_srv = require('../../zhongtan/configuration/CustomerServer')
 const rateSrv = require('../configuration/ExchangeRateConfigServer')
 const Op = model.Op
+const logger = require('../../../app/logger').createLogger(__filename)
 
 const tb_user = model.common_user
 const tb_vessel = model.zhongtan_invoice_vessel
@@ -235,7 +236,13 @@ exports.emptyReturnSaveAct = async req => {
       con.invoice_containers_edi_discharge_date = discharge_date
       // 保存计算超期费计算结果
       if(return_date) {
-        con.invoice_containers_empty_return_date = moment(return_date, 'DD/MM/YYYY').format('DD/MM/YYYY')
+        // 只在校验通过时写回还箱日，避免非法输入被 format 成 "Invalid date" 存库
+        let returnMoment = moment(return_date, ['DD/MM/YYYY', 'YYYY-MM-DD'], true)
+        if(returnMoment.isValid()) {
+          con.invoice_containers_empty_return_date = returnMoment.format('DD/MM/YYYY')
+        }else {
+          logger.error('还箱日格式非法，未写回: ' + return_date)
+        }
         con.invoice_containers_empty_return_overdue_amount = doc.invoice_containers_empty_return_overdue_amount
         con.invoice_containers_empty_return_overdue_days = doc.invoice_containers_empty_return_overdue_days
         if(doc.invoice_containers_empty_return_overdue_amount && doc.invoice_containers_empty_return_overdue_days) {
