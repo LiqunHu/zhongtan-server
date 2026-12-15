@@ -19,7 +19,9 @@ const DUE_AMOUNT_SQL = `(CASE WHEN IFNULL(a.invoice_containers_actually_return_d
       ELSE IFNULL(a.invoice_containers_empty_return_overdue_amount,'')+0 END)
     ELSE IFNULL(a.invoice_containers_empty_return_overdue_amount,'')+0 END)`
 const PAID_AMOUNT_SQL = `(IFNULL(a.invoice_containers_empty_return_overdue_amount_receipt,'')+0 + IFNULL(a.invoice_containers_empty_return_overdue_deduction,'')+0)`
-const UNPAID_SQL = ` and (a.invoice_containers_empty_return_invoice_date is null
+// UNPAID 清单不体现 SOC 箱：SOC 属货主自有箱，不产生 DND 欠费
+// 用 IFNULL 兜底，避免 type 为 NULL 的普通箱被 `!= 'S'` 判断成 NULL 而漏掉
+const UNPAID_SQL = ` and IFNULL(a.invoice_containers_type,'') != 'S' and (a.invoice_containers_empty_return_invoice_date is null
         or a.invoice_containers_empty_return_receipt_date is null
         or a.invoice_containers_actually_return_date is null
         or ${DUE_AMOUNT_SQL} > ${PAID_AMOUNT_SQL}) `
@@ -42,7 +44,7 @@ const parseAmount = v => {  if (v === null || v === undefined || v === '') retur
 
 /**
  * 箱属性筛选：NORMAL（普通箱）/ SOC / AUCTION（拍卖箱）。
- * SOC 与拍卖箱不参与黑名单锁定，但仍需在 UNPAID 清单里能筛出来核对。
+ * 这里只负责“按属性筛选”；UNPAID 清单额外无条件排除 SOC，见 UNPAID_SQL。
  */
 const appendContainerAttr = (queryStr, attr) => {
   if (!attr) return queryStr
@@ -178,7 +180,7 @@ exports.searchAct = async req => {
       if(doc.search_data.is_paid === '1') {
         queryStr += ` and (a.invoice_containers_empty_return_invoice_date is not null and a.invoice_containers_empty_return_receipt_date is not null ) `
       } else {
-        // 不再排除 SOC：SOC/拍卖箱不锁定，但要在 UNPAID 清单里体现，用 container_attr 筛选
+        // UNPAID 清单直接排除 SOC 箱（SOC 不产生 DND 欠费）
         queryStr += UNPAID_SQL
       }
     }
@@ -313,7 +315,7 @@ exports.exportDataAct = async(req, res) => {
       if(doc.search_data.is_paid === '1') {
         queryStr += ` and (a.invoice_containers_empty_return_invoice_date is not null and a.invoice_containers_empty_return_receipt_date is not null ) `
       } else {
-        // 不再排除 SOC：SOC/拍卖箱不锁定，但要在 UNPAID 清单里体现，用 container_attr 筛选
+        // UNPAID 清单直接排除 SOC 箱（SOC 不产生 DND 欠费）
         queryStr += UNPAID_SQL
       }
     }

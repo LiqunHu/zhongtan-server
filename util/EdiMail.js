@@ -46,6 +46,9 @@ const EDI_CFG = Object.assign({
   reportTo: ''
 }, config.ediMail || {})
 
+// 会写空箱库存的 EDI 类别：34进场 36出场 44卸船 46装船
+const EMPTY_STOCK_TYPES = ['34', '36', '44', '46']
+
 // 任务状态：0处理中 1成功 2失败 3未匹配堆场 4部分待匹配 5忽略(非EDI)
 const STATUS = {
   PROCESSING: '0',
@@ -920,6 +923,10 @@ const updateContainerEdi = async (ediData, options) => {
 const updateContainerEmptyStock = async (ediData) => {
   const isWharf = ediData.isWharf
   const ediType = ediData.ediType
+  // 非这四类没有任何进出场日期可写，落进去只会产生一条只有箱号的空记录
+  if (EMPTY_STOCK_TYPES.indexOf(ediType) < 0) {
+    return
+  }
   if (!ediData.ediDate || String(ediData.ediDate).length < 8) {
     return
   }
@@ -1122,13 +1129,20 @@ const processAttachment = async (ctx, attachment, ediDepots) => {
       skipped++
     }
 
-    // 空箱库存与 shipment 只在真正写入（含部分写入）时同步，且各自失败互不影响
-    if (result.result === 'updated' || result.result === 'partial') {
+    // 空箱库存反映堆场物理进出场事实，与发票箱/舱单是否匹配无关：
+    // 11-28 重写曾把这段收紧到 updated/partial 之内，箱还没录入时库存就漏记，
+    // 要等最长 24 小时的待匹配回填，超阈值放弃后永久缺失。
+    // 这里恢复重写前的口径——报文解析成功即写，重复由 uploadEmptyStockContainer 幂等拦截。
+    if (EMPTY_STOCK_TYPES.indexOf(ediData.ediType) >= 0) {
       try {
         await updateContainerEmptyStock(ediData)
       } catch (e) {
         logger.error('EDI更新空箱库存失败(' + (ediData.containerNo || '') + '): ' + e.message)
       }
+    }
+
+    // shipment 与审计仍跟随实际写入，避免未匹配事件污染
+    if (result.result === 'updated' || result.result === 'partial') {
       try {
         await updateShipmentList(ediData)
       } catch (e) {
@@ -1546,5 +1560,5 @@ const readEdiPending = async (limit) => {
 module.exports = {
   readEdiMail: readEdiMail,
   readEdiPending: readEdiPending,
-  _internal: { parseEvents: parseEvents, matchDepot: matchDepot, splitSegments: splitSegments, updateContainerEdi: updateContainerEdi, fetchMail: fetchMail, openBox: openBox, closeBox: closeBox, searchUids: searchUids }
+  _internal: { parseEvents: parseEvents, matchDepot: matchDepot, splitSegments: splitSegments, updateContainerEdi: updateContainerEdi, updateContainerEmptyStock: updateContainerEmptyStock, processAttachment: processAttachment, fetchMail: fetchMail, openBox: openBox, closeBox: closeBox, searchUids: searchUids }
 }
