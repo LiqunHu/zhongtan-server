@@ -314,7 +314,13 @@ exports.changeBlacklistAct = async req => {
       operator_id: operator.user_id || null,
       operator_name: operator.user_name || operator.user_username || null
     })
-    return common.success()
+
+    // 人工解锁：同步复核共用同一票箱的关联客户（如箱挂代理、票开收货人）
+    let related = []
+    if (doc.user_blacklist === GLBConfig.DISABLE) {
+      related = await syncReleaseRelated(doc.user_id, modiuser.user_name, operator)
+    }
+    return common.success({ related: related })
   } else {
     return common.error('operator_03')
   }
@@ -607,6 +613,94 @@ const writeBlacklistLog = async doc => {
 }
 
 /**
+ * 找出与某客户共用过同一票箱的其他客户。
+ * 场景：箱记在 A（代理/中间商）名下、超期费票据开给 B（收货人），
+ * 人工解除 B 时 A 仍被锁在同一票箱上，需要一并复核。
+ * 箱来源：①当前挂在该客户名下的箱；②该客户黑名单留痕里出现过的箱（箱可能已改挂他人）。
+ */
+const findRelatedCustomers = async user_id => {
+  let idSet = new Set()
+  let rows = await model.simpleSelect(
+    `SELECT invoice_containers_id FROM tbl_zhongtan_invoice_containers
+      WHERE state = 1 AND invoice_containers_customer_id = ?`, [user_id])
+  for (let r of (rows || [])) idSet.add(r.invoice_containers_id)
+
+  let logs = await model.simpleSelect(
+    `SELECT blacklist_container_id FROM tbl_zhongtan_customer_blacklist_log
+      WHERE blacklist_customer_id = ? AND blacklist_container_id IS NOT NULL
+      ORDER BY created_at DESC LIMIT 50`, [user_id])
+  for (let r of (logs || [])) idSet.add(r.blacklist_container_id)
+
+  if (idSet.size === 0) return []
+  let idList = Array.from(idSet)
+  let holders = idList.map(() => '?').join(',')
+  let owners = await model.simpleSelect(
+    `SELECT DISTINCT invoice_containers_customer_id AS cid FROM tbl_zhongtan_invoice_containers
+      WHERE invoice_containers_id IN (${holders})
+        AND invoice_containers_customer_id IS NOT NULL
+        AND invoice_containers_customer_id <> ''
+        AND invoice_containers_customer_id <> ?`, idList.concat([user_id]))
+  return (owners || []).map(o => o.cid).filter(Boolean)
+}
+
+/**
+ * 人工解除黑名单时，同步复核关联客户：
+ * 各自按自己的判定结果处理——判定为“不需拉黑且已结清”的自动解除，有欠费的原样保留。
+ * 人工锁定的客户不动。
+ */
+const syncReleaseRelated = async (user_id, customer_name, operator) => {
+  let related = []
+  let cids = []
+  let sourceName = customer_name
+  if (!sourceName) {
+    try {
+      let cu = await tb_user.findOne({ where: { user_id: user_id, state: GLBConfig.ENABLE } })
+      sourceName = cu ? cu.user_name : user_id
+    } catch (e) {
+      sourceName = user_id
+    }
+  }
+  try {
+    cids = await findRelatedCustomers(user_id)
+  } catch (error) {
+    logger.error('[blacklist] find related customers failed: ' + error.stack)
+    return related
+  }
+
+  for (let cid of cids) {
+    try {
+      let u = await tb_user.findOne({
+        where: { user_id: cid, state: GLBConfig.ENABLE }
+      })
+      if (!u) continue
+      // 只处理已被自动锁定的关联客户
+      if (u.user_blacklist !== GLBConfig.ENABLE) continue
+      if (u.blacklist_from !== GLBConfig.DISABLE) {
+        related.push({ user_id: cid, user_name: u.user_name, action: 'manual_skip' })
+        continue
+      }
+      let ret = await exports.applyCustomerBlacklist(cid, {
+        apply: true,
+        operator: operator,
+        ctx: { doc_no: '关联客户同步复核（由 ' + sourceName + ' 解除黑名单触发）' }
+      })
+      related.push({
+        user_id: cid,
+        user_name: u.user_name,
+        action: ret.action,
+        reason_code: ret.reasonCode || null,
+        settled: ret.settled,
+        unpaid: ret.unpaid
+      })
+    } catch (error) {
+      logger.error('[blacklist] sync release related failed ' + cid + ': ' + error.stack)
+      related.push({ user_id: cid, action: 'error' })
+    }
+  }
+  return related
+}
+
+/**
  * 客户黑名单判定（只读，不写库）
  * settled 表示该客户超期费是否已全部结清，用于“解除黑名单必须已结清”的保护。
  */
@@ -892,6 +986,18 @@ exports.importDemurrageCheck = async (user_id, ctx) => {
     let ret = await exports.applyCustomerBlacklist(user_id, { apply: true, ctx: ctx })
     if (ret.action === 'blacklist' || ret.action === 'release') {
       logger.info('[blacklist] auto ' + ret.action + ' ' + user_id + ' rule=' + (ret.reasonCode || '-') + '(' + (exports.getBlacklistRuleName(ret.reasonCode) || '-') + ') order=' + (ret.order || '') + ' settled=' + ret.settled + ' blWaived=' + (ret.waived || 0))
+    }
+    // 解除后同步复核共用同一票箱的关联客户：
+    // 开收据时票据按箱的当前归属客户落库（收货人），而箱可能仍挂在代理名下被锁着，
+    // 单看一个客户永远解不掉另一边。
+    if (ret.action === 'release') {
+      let operator = (ctx && (ctx.operator_id || ctx.operator_name))
+        ? { user_id: ctx.operator_id || null, user_name: ctx.operator_name || null }
+        : null
+      ret.related = await syncReleaseRelated(user_id, null, operator)
+      if (ret.related.length > 0) {
+        logger.info('[blacklist] related-check ' + user_id + ' -> ' + JSON.stringify(ret.related))
+      }
     }
     return ret
   } catch (error) {
